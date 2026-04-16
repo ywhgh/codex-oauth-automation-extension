@@ -86,8 +86,8 @@ const LOG_PREFIX = '[MultiPage:bg]';
 const CHATGPT_HOME_URL = 'https://chatgpt.com/';
 const CHATGPT_PAGE_SOURCE = 'chatgpt-page';
 const SIGNUP_PAGE_INJECT_FILES = ['content/activation-utils.js', 'content/utils.js', 'content/signup-page.js'];
-const FIRST_AUTOMATION_STEP = 2;
-const LAST_AUTOMATION_STEP = 10;
+const FIRST_AUTOMATION_STEP = 1;
+const LAST_AUTOMATION_STEP = 9;
 const DUCK_AUTOFILL_URL = 'https://duckduckgo.com/email/settings/autofill';
 const ICLOUD_SETUP_URLS = [
   'https://setup.icloud.com.cn/setup/ws/1',
@@ -4751,6 +4751,15 @@ async function handleMessage(message, sender) {
         notifyStepError(message.step, STOP_ERROR_MESSAGE);
         return { ok: true };
       }
+      if (message.step === 1) {
+        const state = await getState();
+        const step1IsRunning = state.stepStatuses?.[1] === 'running';
+        if (!step1IsRunning && message.payload?.oauthUrl) {
+          await handleStepData(message.step, message.payload);
+          notifyStepComplete(message.step, message.payload);
+          return { ok: true };
+        }
+      }
       await setStepStatus(message.step, 'completed');
       await addLog(`步骤 ${message.step} 已完成`, 'ok');
       await handleStepData(message.step, message.payload);
@@ -4759,6 +4768,14 @@ async function handleMessage(message, sender) {
     }
 
     case 'STEP_ERROR': {
+      if (message.step === 1) {
+        const state = await getState();
+        const step1IsRunning = state.stepStatuses?.[1] === 'running';
+        if (!step1IsRunning && isInternalOAuthLinkFetchActive()) {
+          notifyStepError(message.step, message.error);
+          return { ok: true };
+        }
+      }
       if (isStopError(message.error)) {
         await setStepStatus(message.step, 'stopped');
         await addLog(`步骤 ${message.step} 已被用户停止`, 'warn');
@@ -5185,8 +5202,9 @@ async function handleStepData(step, payload) {
 // Map of step -> { resolve, reject } for waiting on step completion
 const stepWaiters = new Map();
 let resumeWaiter = null;
+let internalOAuthLinkFetchCount = 0;
 const AUTO_RUN_SIGNAL_COMPLETION_TIMEOUT_MS = 120000;
-const AUTO_RUN_BACKGROUND_COMPLETED_STEPS = new Set([4, 6, 7, 8, 10]);
+const AUTO_RUN_BACKGROUND_COMPLETED_STEPS = new Set([1, 4, 6, 7, 8]);
 const STEP_COMPLETION_SIGNAL_STEPS = new Set([1, 2, 3, 5, 9]);
 
 function waitForStepComplete(step, timeoutMs = 120000) {
@@ -5211,6 +5229,10 @@ function waitForStepComplete(step, timeoutMs = 120000) {
 
 function doesStepUseCompletionSignal(step) {
   return STEP_COMPLETION_SIGNAL_STEPS.has(step);
+}
+
+function isInternalOAuthLinkFetchActive() {
+  return internalOAuthLinkFetchCount > 0;
 }
 
 function notifyStepComplete(step, payload) {
@@ -5414,7 +5436,7 @@ async function executeStep(step, options = {}) {
 
   const state = await getState();
 
-  // Set flow start time on the visible first step; step 1 may still run internally later.
+  // Set flow start time on the visible first step; OAuth refreshes still use the step 1 completion signal internally.
   const firstStep = typeof FIRST_AUTOMATION_STEP !== 'undefined' ? FIRST_AUTOMATION_STEP : 2;
   if ((step === firstStep || step === 1) && !state.flowStartTime) {
     await setState({ flowStartTime: Date.now() });
@@ -5831,12 +5853,12 @@ async function runAutoSequenceFromStep(startStep, context = {}) {
   if (continued) {
     await addLog(`=== 目标 ${targetRun}/${totalRuns} 轮：继续当前进度，从步骤 ${startStep} 开始（第 ${attemptRuns} 次尝试）===`, 'info');
   } else {
-    await addLog(`=== 目标 ${targetRun}/${totalRuns} 轮：第 ${attemptRuns} 次尝试，阶段 1，打开 ChatGPT 注册页 ===`, 'info');
+    await addLog(`=== 目标 ${targetRun}/${totalRuns} 轮：第 ${attemptRuns} 次尝试，阶段 1，清理并打开 ChatGPT 注册页 ===`, 'info');
   }
 
   const firstStep = typeof FIRST_AUTOMATION_STEP !== 'undefined' ? FIRST_AUTOMATION_STEP : 2;
-  if (startStep <= firstStep) {
-    for (const step of [firstStep]) {
+  if (startStep <= 2) {
+    for (let step = firstStep; step <= 2; step += 1) {
       if (step < startStep) continue;
       await executeStepAndWait(step, AUTO_STEP_DELAYS[step]);
     }
@@ -6207,7 +6229,7 @@ async function autoRunLoop(totalRuns, options = {}) {
           startStep = resumeStep;
           useExistingProgress = true;
         } else if (hasSavedProgress(currentState.stepStatuses)) {
-          await addLog('检测到当前流程已处理完成，本轮将改为从步骤 2 重新开始。', 'info');
+          await addLog(`检测到当前流程已处理完成，本轮将改为从步骤 ${startStep} 重新开始。`, 'info');
         }
       }
 
@@ -6494,21 +6516,35 @@ async function resumeAutoRun() {
 }
 
 // ============================================================
-// Step 1: Get OAuth Link
+// Internal: Get OAuth Link
 // ============================================================
 
-async function executeStep1(state) {
+async function executeOAuthLinkStep(state) {
   if (getPanelMode(state) === 'sub2api') {
     return executeSub2ApiStep1(state);
   }
   return executeCpaStep1(state);
 }
 
+async function executeOAuthLinkStepAndWait(state, timeoutMs = 120000) {
+  internalOAuthLinkFetchCount += 1;
+  const waitForFreshOAuth = waitForStepComplete(1, timeoutMs);
+  try {
+    await executeOAuthLinkStep(state);
+    return await waitForFreshOAuth;
+  } catch (err) {
+    notifyStepError(1, getErrorMessage(err));
+    throw err;
+  } finally {
+    internalOAuthLinkFetchCount = Math.max(0, internalOAuthLinkFetchCount - 1);
+  }
+}
+
 async function executeCpaStep1(state) {
   if (!state.vpsUrl) {
     throw new Error('尚未配置 CPA 地址，请先在侧边栏填写。');
   }
-  await addLog('步骤 1：正在打开 CPA 面板...');
+  await addLog('OAuth：正在打开 CPA 面板...');
 
   const injectFiles = ['content/activation-utils.js', 'content/utils.js', 'content/vps-panel.js'];
 
@@ -6518,20 +6554,20 @@ async function executeCpaStep1(state) {
   const tabId = tab.id;
   await rememberSourceLastUrl('vps-panel', state.vpsUrl);
 
-  await addLog('步骤 1：CPA 面板已打开，正在等待页面进入目标地址...');
+  await addLog('OAuth：CPA 面板已打开，正在等待页面进入目标地址...');
   const matchedTab = await waitForTabUrlFamily('vps-panel', tabId, state.vpsUrl, {
     timeoutMs: 15000,
     retryDelayMs: 400,
   });
   if (!matchedTab) {
-    await addLog('步骤 1：CPA 页面尚未完全进入目标地址，继续尝试连接内容脚本...', 'warn');
+    await addLog('OAuth：CPA 页面尚未完全进入目标地址，继续尝试连接内容脚本...', 'warn');
   }
 
   await ensureContentScriptReadyOnTab('vps-panel', tabId, {
     inject: injectFiles,
     timeoutMs: 45000,
     retryDelayMs: 900,
-    logMessage: '步骤 1：CPA 面板仍在加载，正在重试连接内容脚本...',
+    logMessage: 'OAuth：CPA 面板仍在加载，正在重试连接内容脚本...',
   });
 
   const result = await sendToContentScriptResilient('vps-panel', {
@@ -6542,7 +6578,7 @@ async function executeCpaStep1(state) {
   }, {
     timeoutMs: 30000,
     retryDelayMs: 700,
-    logMessage: '步骤 1：CPA 面板通信未就绪，正在等待页面恢复...',
+    logMessage: 'OAuth：CPA 面板通信未就绪，正在等待页面恢复...',
   });
 
   if (result?.error) {
@@ -6561,7 +6597,7 @@ async function executeSub2ApiStep1(state) {
     throw new Error('尚未配置 SUB2API 登录密码，请先在侧边栏填写。');
   }
 
-  await addLog('步骤 1：正在打开 SUB2API 后台...');
+  await addLog('OAuth：正在打开 SUB2API 后台...');
 
   const injectFiles = ['content/utils.js', 'content/sub2api-panel.js'];
 
@@ -6571,13 +6607,13 @@ async function executeSub2ApiStep1(state) {
   const tabId = tab.id;
   await rememberSourceLastUrl('sub2api-panel', sub2apiUrl);
 
-  await addLog('步骤 1：SUB2API 页面已打开，正在等待页面进入目标地址...');
+  await addLog('OAuth：SUB2API 页面已打开，正在等待页面进入目标地址...');
   const matchedTab = await waitForTabUrlFamily('sub2api-panel', tabId, sub2apiUrl, {
     timeoutMs: 15000,
     retryDelayMs: 400,
   });
   if (!matchedTab) {
-    await addLog('步骤 1：SUB2API 页面尚未稳定，继续尝试连接内容脚本...', 'warn');
+    await addLog('OAuth：SUB2API 页面尚未稳定，继续尝试连接内容脚本...', 'warn');
   }
 
   await ensureContentScriptReadyOnTab('sub2api-panel', tabId, {
@@ -6585,7 +6621,7 @@ async function executeSub2ApiStep1(state) {
     injectSource: 'sub2api-panel',
     timeoutMs: 45000,
     retryDelayMs: 900,
-    logMessage: '步骤 1：SUB2API 页面仍在加载，正在重试连接内容脚本...',
+    logMessage: 'OAuth：SUB2API 页面仍在加载，正在重试连接内容脚本...',
   });
 
   const result = await sendToContentScript('sub2api-panel', {
@@ -6608,21 +6644,24 @@ async function executeSub2ApiStep1(state) {
 }
 
 // ============================================================
+// Step 1: Cleanup ChatGPT residual session
+// ============================================================
+
+async function executeStep1() {
+  await addLog('步骤 1：正在清理 ChatGPT 登录残留...');
+  const result = await cleanupChatGptResidualSession({
+    stepLabel: '步骤 1',
+    throwOnBrowsingDataError: false,
+  });
+  await completeStepFromBackground(1, result);
+}
+
+// ============================================================
 // Step 2: Open ChatGPT (Background opens chatgpt.com, signup-page.js clicks Register)
 // ============================================================
 
 async function executeStep2(state) {
   await addLog('步骤 2：正在打开 ChatGPT...');
-  try {
-    await addLog('步骤 2：先清理上轮 ChatGPT 残留，避免复用旧登录态...', 'info');
-    await cleanupChatGptResidualSession({
-      stepLabel: '步骤 2',
-      throwOnBrowsingDataError: false,
-      logSummary: false,
-    });
-  } catch (err) {
-    await addLog(`步骤 2：预清理 ChatGPT 残留失败，继续尝试打开注册页：${getErrorMessage(err)}`, 'warn');
-  }
 
   const tabId = await reuseOrCreateTab(CHATGPT_PAGE_SOURCE, CHATGPT_HOME_URL, {
     reloadIfSameUrl: true,
@@ -7363,7 +7402,8 @@ async function handleChatGptOnboardingOnTab(tabId) {
         )).filter(isVisible);
         const pageText = normalize(document.body?.innerText || document.body?.textContent || '');
         const isOnboarding = /what\s+brings\s+you\s+to\s+chatgpt|we[’']ll\s+use\s+this\s+information/i.test(pageText)
-          || /school\s+work\s+personal\s+tasks\s+fun\s+and\s+entertainment/i.test(pageText);
+          || /school\s+work\s+personal\s+tasks\s+fun\s+and\s+entertainment/i.test(pageText)
+          || /是什么促使你使用\s*ChatGPT|我们会利用这些信息|我们将使用这些信息|学校\s+工作\s+个人任务\s+乐趣和娱乐|个人任务\s+乐趣和娱乐/i.test(pageText);
         const isHome = /where\s+should\s+we\s+begin/i.test(pageText)
           || Boolean(document.querySelector('textarea, [contenteditable="true"]'));
 
@@ -7380,7 +7420,7 @@ async function handleChatGptOnboardingOnTab(tabId) {
             return { state: 'onboarding', action: 'skip', buttonText: actionText(skip), url: location.href };
           }
 
-          const option = candidates.find((el) => /personal\s+tasks|work|other|school|个人|工作|其他|学校/i.test(actionText(el)));
+          const option = candidates.find((el) => /personal\s+tasks|fun\s+and\s+entertainment|work|other|school|个人|工作|其他|学校|乐趣|娱乐/i.test(actionText(el)));
           if (option) {
             click(option);
             const next = candidates.find((el) => /^(next|continue|下一步|继续)$/i.test(actionText(el)));
@@ -7499,13 +7539,10 @@ async function executeStep5(state) {
 
 async function refreshOAuthUrlBeforeStep6(state) {
   await addLog(`步骤 6：正在刷新登录用的 ${getPanelModeLabel(state)} OAuth 链接...`);
-  console.log(LOG_PREFIX, '[refreshOAuthUrlBeforeStep6] preparing fresh OAuth via step 1');
-  const waitForFreshOAuth = waitForStepComplete(1, 120000);
-  console.log(LOG_PREFIX, '[refreshOAuthUrlBeforeStep6] executing step 1 for fresh OAuth');
-  await executeStep1(state);
-  console.log(LOG_PREFIX, '[refreshOAuthUrlBeforeStep6] step 1 execute returned, waiting for completion signal');
-  await waitForFreshOAuth;
-  console.log(LOG_PREFIX, '[refreshOAuthUrlBeforeStep6] step 1 completion signal received');
+  console.log(LOG_PREFIX, '[refreshOAuthUrlBeforeStep6] preparing fresh OAuth via management panel');
+  console.log(LOG_PREFIX, '[refreshOAuthUrlBeforeStep6] executing internal OAuth fetch');
+  await executeOAuthLinkStepAndWait(state, 120000);
+  console.log(LOG_PREFIX, '[refreshOAuthUrlBeforeStep6] internal OAuth completion signal received');
 
   const latestState = await getState();
   if (!latestState.oauthUrl) {
@@ -7760,8 +7797,10 @@ let step8TabUpdatedListener = null;
 let step8PendingReject = null;
 const STEP8_CLICK_EFFECT_TIMEOUT_MS = 15000;
 const STEP8_CLICK_RETRY_DELAY_MS = 500;
+const STEP8_URL_CHANGE_SETTLE_MS = 3000;
 const STEP8_READY_WAIT_TIMEOUT_MS = 30000;
 const STEP8_MAX_ROUNDS = 5;
+const STEP8_ADD_PHONE_OAUTH_REFRESH_MAX_ATTEMPTS = 2;
 const STEP8_SIGNUP_PAGE_INJECT_FILES = SIGNUP_PAGE_INJECT_FILES;
 const STEP8_STRATEGIES = [
   { mode: 'content', strategy: 'requestSubmit', label: 'form.requestSubmit' },
@@ -7797,6 +7836,35 @@ function throwIfStep8SettledOrStopped(isSettled = false) {
   if (isSettled || stopRequested) {
     throw new Error(STOP_ERROR_MESSAGE);
   }
+}
+
+function isStep8AddPhoneUrl(rawUrl) {
+  const parsed = parseUrlSafely(rawUrl);
+  return Boolean(
+    parsed
+    && isSignupPageHost(parsed.hostname)
+    && /\/add-phone(?:[/?#]|$)/i.test(parsed.pathname)
+  );
+}
+
+function isStep8AddPhonePageState(pageState) {
+  if (!pageState) return false;
+  return Boolean(
+    pageState.addPhonePage
+    || pageState.state === 'add_phone_page'
+    || isStep8AddPhoneUrl(pageState.url)
+  );
+}
+
+function createStep8AddPhonePageError(message, pageState = null) {
+  const error = new Error(message);
+  error.step8AddPhonePage = true;
+  error.pageState = pageState;
+  return error;
+}
+
+function isStep8AddPhonePageError(error) {
+  return Boolean(error?.step8AddPhonePage);
 }
 
 async function ensureStep8SignupPageReady(tabId, options = {}) {
@@ -7835,8 +7903,11 @@ async function waitForStep8Ready(tabId, timeoutMs = STEP8_READY_WAIT_TIMEOUT_MS)
   while (Date.now() - start < timeoutMs) {
     throwIfStopped();
     const pageState = await getStep8PageState(tabId);
-    if (pageState?.addPhonePage) {
-      throw new Error('步骤 8：认证页进入了手机号页面，当前不是 OAuth 同意页，无法继续自动授权。');
+    if (isStep8AddPhonePageState(pageState)) {
+      throw createStep8AddPhonePageError(
+        '步骤 8：认证页进入了手机号页面，准备重新拉取 OAuth 链接。',
+        pageState
+      );
     }
     if (pageState?.consentReady) {
       return pageState;
@@ -7904,6 +7975,96 @@ async function triggerStep8ContentStrategy(tabId, strategy) {
   return result;
 }
 
+function updateStep8TabUrlAndWait(tabId, url, timeoutMs = 45000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('步骤 8：重新打开 OAuth 链接后等待页面加载完成超时。'));
+    }, timeoutMs);
+
+    const listener = (updatedTabId, changeInfo) => {
+      if (updatedTabId !== tabId) return;
+      if (changeInfo.status !== 'complete') return;
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    chrome.tabs.onUpdated.addListener(listener);
+
+    chrome.tabs.update(tabId, { url, active: true }).catch((err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+  });
+}
+
+async function navigateStep8ToOAuthUrl(tabId, oauthUrl, timeoutMs = 45000) {
+  if (!oauthUrl) {
+    throw new Error('步骤 8：重新拉取 OAuth 后仍未拿到可用链接。');
+  }
+
+  let targetTabId = tabId;
+  if (!Number.isInteger(targetTabId)) {
+    targetTabId = await reuseOrCreateTab('signup-page', oauthUrl);
+    return targetTabId;
+  }
+
+  try {
+    await updateStep8TabUrlAndWait(targetTabId, oauthUrl, timeoutMs);
+  } catch (err) {
+    targetTabId = await reuseOrCreateTab('signup-page', oauthUrl);
+    return targetTabId;
+  }
+
+  await rememberSourceLastUrl('signup-page', oauthUrl);
+  await ensureStep8SignupPageReady(targetTabId, {
+    timeoutMs: Math.min(15000, timeoutMs),
+    logMessage: '步骤 8：重新拉取 OAuth 后认证页内容脚本尚未就绪，正在等待页面恢复...',
+  });
+  return targetTabId;
+}
+
+async function refreshStep8OAuthFromManagement(state, attempt, maxAttempts) {
+  const latestBeforeRefresh = await getState();
+  const refreshState = { ...state, ...latestBeforeRefresh };
+  const panelLabel = getPanelModeLabel(refreshState);
+
+  await addLog(
+    `步骤 8：检测到认证页跳到手机号页，正在重新拉取 ${panelLabel} OAuth 链接（${attempt}/${maxAttempts}）...`,
+    'warn'
+  );
+
+  await executeOAuthLinkStepAndWait(refreshState, 120000);
+
+  const latestState = await getState();
+  if (!latestState.oauthUrl) {
+    throw new Error('步骤 8：重新拉取 OAuth 链接后仍未拿到可用链接。');
+  }
+
+  return latestState;
+}
+
+async function recoverStep8FromAddPhonePage(tabId, state, attempt, maxAttempts) {
+  const latestState = await refreshStep8OAuthFromManagement(state, attempt, maxAttempts);
+  const refreshedTabId = await navigateStep8ToOAuthUrl(tabId, latestState.oauthUrl);
+  await addLog('步骤 8：已重新打开最新 OAuth 链接，继续等待 OAuth 同意页...', 'info');
+  return {
+    state: { ...state, ...latestState },
+    tabId: refreshedTabId,
+  };
+}
+
 async function reloadStep8ConsentPage(tabId, timeoutMs = 30000) {
   if (!Number.isInteger(tabId)) {
     throw new Error('步骤 8：缺少有效的认证页标签页，无法刷新后重试。');
@@ -7949,6 +8110,8 @@ async function reloadStep8ConsentPage(tabId, timeoutMs = 30000) {
 async function waitForStep8ClickEffect(tabId, baselineUrl, timeoutMs = STEP8_CLICK_EFFECT_TIMEOUT_MS) {
   const start = Date.now();
   let recovered = false;
+  let changedAuthUrl = '';
+  let changedAuthUrlAt = 0;
 
   while (Date.now() - start < timeoutMs) {
     throwIfStopped();
@@ -7958,13 +8121,35 @@ async function waitForStep8ClickEffect(tabId, baselineUrl, timeoutMs = STEP8_CLI
       throw new Error('步骤 8：认证页面标签页已关闭，无法继续自动授权。');
     }
 
+    if (isStep8AddPhoneUrl(tab.url)) {
+      throw createStep8AddPhonePageError(
+        '步骤 8：点击“继续”后页面跳到了手机号页面，准备重新拉取 OAuth 链接。',
+        { url: tab.url, addPhonePage: true }
+      );
+    }
+
     if (baselineUrl && typeof tab.url === 'string' && tab.url !== baselineUrl) {
-      return { progressed: true, reason: 'url_changed', url: tab.url };
+      const parsed = parseUrlSafely(tab.url);
+      if (!parsed || !isSignupPageHost(parsed.hostname)) {
+        return { progressed: true, reason: 'url_changed', url: tab.url };
+      }
+
+      if (tab.url !== changedAuthUrl) {
+        changedAuthUrl = tab.url;
+        changedAuthUrlAt = Date.now();
+      }
+
+      if (Date.now() - changedAuthUrlAt >= STEP8_URL_CHANGE_SETTLE_MS) {
+        return { progressed: true, reason: 'url_changed', url: tab.url };
+      }
     }
 
     const pageState = await getStep8PageState(tabId);
-    if (pageState?.addPhonePage) {
-      throw new Error('步骤 8：点击“继续”后页面跳到了手机号页面，当前流程无法继续自动授权。');
+    if (isStep8AddPhonePageState(pageState)) {
+      throw createStep8AddPhonePageError(
+        '步骤 8：点击“继续”后页面跳到了手机号页面，准备重新拉取 OAuth 链接。',
+        pageState
+      );
     }
     if (pageState === null) {
       if (!recovered) {
@@ -8064,6 +8249,9 @@ async function executeStep8(state) {
 
     (async () => {
       try {
+        let currentState = state;
+        let addPhoneRefreshAttempts = 0;
+
         throwIfStep8SettledOrStopped(resolved);
         signupTabId = await getTabId('signup-page');
         throwIfStep8SettledOrStopped(resolved);
@@ -8087,7 +8275,32 @@ async function executeStep8(state) {
 
         for (let round = 1; round <= STEP8_MAX_ROUNDS && !resolved; round++) {
           throwIfStep8SettledOrStopped(resolved);
-          const pageState = await waitForStep8Ready(signupTabId);
+          let pageState = null;
+          try {
+            pageState = await waitForStep8Ready(signupTabId);
+          } catch (err) {
+            if (isStep8AddPhonePageError(err)) {
+              if (addPhoneRefreshAttempts >= STEP8_ADD_PHONE_OAUTH_REFRESH_MAX_ATTEMPTS) {
+                throw new Error(
+                  `步骤 8：重新拉取 OAuth ${STEP8_ADD_PHONE_OAUTH_REFRESH_MAX_ATTEMPTS} 次后仍进入手机号页面，请人工完成手机号验证或更换已通过验证的账号。`
+                );
+              }
+              addPhoneRefreshAttempts += 1;
+              const recovered = await recoverStep8FromAddPhonePage(
+                signupTabId,
+                currentState,
+                addPhoneRefreshAttempts,
+                STEP8_ADD_PHONE_OAUTH_REFRESH_MAX_ATTEMPTS
+              );
+              currentState = recovered.state;
+              signupTabId = recovered.tabId;
+              round = 0;
+              await sleepWithStop(STEP8_CLICK_RETRY_DELAY_MS);
+              continue;
+            }
+
+            throw err;
+          }
           if (!pageState?.consentReady) {
             await sleepWithStop(STEP8_CLICK_RETRY_DELAY_MS);
             continue;
@@ -8109,7 +8322,32 @@ async function executeStep8(state) {
             return;
           }
 
-          const effect = await waitForStep8ClickEffect(signupTabId, pageState.url);
+          let effect = null;
+          try {
+            effect = await waitForStep8ClickEffect(signupTabId, pageState.url);
+          } catch (err) {
+            if (isStep8AddPhonePageError(err)) {
+              if (addPhoneRefreshAttempts >= STEP8_ADD_PHONE_OAUTH_REFRESH_MAX_ATTEMPTS) {
+                throw new Error(
+                  `步骤 8：点击后重新拉取 OAuth ${STEP8_ADD_PHONE_OAUTH_REFRESH_MAX_ATTEMPTS} 次仍进入手机号页面，请人工完成手机号验证或更换已通过验证的账号。`
+                );
+              }
+              addPhoneRefreshAttempts += 1;
+              const recovered = await recoverStep8FromAddPhonePage(
+                signupTabId,
+                currentState,
+                addPhoneRefreshAttempts,
+                STEP8_ADD_PHONE_OAUTH_REFRESH_MAX_ATTEMPTS
+              );
+              currentState = recovered.state;
+              signupTabId = recovered.tabId;
+              round = 0;
+              await sleepWithStop(STEP8_CLICK_RETRY_DELAY_MS);
+              continue;
+            }
+
+            throw err;
+          }
           if (resolved) {
             return;
           }
@@ -8302,7 +8540,7 @@ function isChatGptCleanupUrl(rawUrl) {
   ].includes(parsed.hostname);
 }
 
-async function clearChatGptClientStorageOnOpenTabs() {
+async function clearChatGptClientStorageOnOpenTabs(stepLabel = '步骤 10') {
   const tabs = await chrome.tabs.query({});
   const targetTabs = tabs.filter((tab) => isChatGptCleanupUrl(tab.url || tab.pendingUrl));
   let clearedTabs = 0;
@@ -8351,16 +8589,16 @@ async function clearChatGptClientStorageOnOpenTabs() {
       });
       clearedTabs += 1;
     } catch (err) {
-      await addLog(`步骤 10：清理标签页 ${tab.id} 的前端缓存失败：${getErrorMessage(err)}`, 'warn');
+      await addLog(`${stepLabel}：清理标签页 ${tab.id} 的前端缓存失败：${getErrorMessage(err)}`, 'warn');
     }
   }
 
   return clearedTabs;
 }
 
-async function removeChatGptBrowsingData() {
+async function removeChatGptBrowsingData(stepLabel = '步骤 10') {
   if (!chrome.browsingData?.remove) {
-    await addLog('步骤 10：当前扩展环境没有 browsingData 权限，已跳过浏览器级 Cookie 清理。', 'warn');
+    await addLog(`${stepLabel}：当前扩展环境没有 browsingData 权限，已跳过浏览器级 Cookie 清理。`, 'warn');
     return false;
   }
 
@@ -8420,12 +8658,12 @@ async function cleanupChatGptResidualSession(options = {}) {
     logSummary = true,
   } = options;
 
-  const frontendTabs = await clearChatGptClientStorageOnOpenTabs();
+  const frontendTabs = await clearChatGptClientStorageOnOpenTabs(stepLabel);
   let browsingDataRemoved = false;
   let browsingDataError = null;
 
   try {
-    browsingDataRemoved = await removeChatGptBrowsingData();
+    browsingDataRemoved = await removeChatGptBrowsingData(stepLabel);
   } catch (err) {
     browsingDataError = err;
     await addLog(`${stepLabel}：浏览器级 ChatGPT 数据清理失败：${getErrorMessage(err)}`, 'warn');
@@ -8454,9 +8692,9 @@ async function cleanupChatGptResidualSession(options = {}) {
 }
 
 async function executeStep10() {
-  await addLog('步骤 10：正在清理 ChatGPT 登录残留...');
+  await addLog('步骤 10：清理步骤已迁移到步骤 1，当前按兼容模式执行一次清理...', 'warn');
 
-  const result = await cleanupChatGptResidualSession();
+  const result = await cleanupChatGptResidualSession({ stepLabel: '步骤 10' });
   await completeStepFromBackground(10, result);
 }
 

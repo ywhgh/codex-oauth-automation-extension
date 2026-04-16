@@ -182,8 +182,8 @@ const STEP_DEFAULT_STATUSES = {
   9: 'pending',
   10: 'pending',
 };
-const FIRST_VISIBLE_STEP = 2;
-const LAST_STEP = 10;
+const FIRST_VISIBLE_STEP = 1;
+const LAST_STEP = 9;
 const VISIBLE_STEPS = Array.from(
   { length: LAST_STEP - FIRST_VISIBLE_STEP + 1 },
   (_, index) => FIRST_VISIBLE_STEP + index
@@ -1758,17 +1758,14 @@ function renderReleaseSnapshot(snapshot) {
 }
 
 async function initializeReleaseInfo() {
-  const fallbackReleaseUrl = sidepanelUpdateService?.releasesPageUrl || 'https://github.com/QLHazyCoder/codex-oauth-automation-extension/releases';
-
-  if (btnReleaseLog) {
-    btnReleaseLog.onclick = () => openExternalUrl(currentReleaseSnapshot?.logUrl || fallbackReleaseUrl);
-  }
+  currentReleaseSnapshot = null;
 
   if (!extensionUpdateStatus || !extensionVersionMeta) {
+    resetUpdateCard();
     return;
   }
 
-  const localVersion = sidepanelUpdateService?.stripVersionPrefix?.(chrome.runtime.getManifest()?.version || '') || '';
+  const localVersion = String(chrome.runtime.getManifest()?.version || '').replace(/^v/i, '');
   extensionUpdateStatus.textContent = localVersion ? `v${localVersion}` : 'v0.0.0';
   extensionUpdateStatus.classList.remove('is-update-available', 'is-check-failed');
   extensionUpdateStatus.classList.add('is-version-label');
@@ -1776,17 +1773,9 @@ async function initializeReleaseInfo() {
   extensionVersionMeta.textContent = '';
   if (btnReleaseLog) {
     btnReleaseLog.hidden = true;
+    btnReleaseLog.onclick = null;
   }
   resetUpdateCard();
-
-  if (!sidepanelUpdateService) {
-    extensionVersionMeta.textContent = '更新检查服务不可用';
-    extensionVersionMeta.hidden = false;
-    return;
-  }
-
-  const snapshot = await sidepanelUpdateService.getReleaseSnapshot();
-  renderReleaseSnapshot(snapshot);
 }
 
 function syncPasswordField(state) {

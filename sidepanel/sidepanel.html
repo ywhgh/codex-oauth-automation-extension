@@ -23,7 +23,6 @@
       <div class="header-version-block">
         <div class="header-version-main">
           <div id="extension-update-status" class="header-version-title">v0.0.0</div>
-          <button id="btn-release-log" class="header-link-btn" type="button" hidden>更新日志</button>
         </div>
         <span id="extension-version-meta" class="header-version-meta" hidden></span>
       </div>
@@ -74,20 +73,6 @@
       </div>
     </div>
   </header>
-
-  <section id="update-section" hidden>
-    <div class="update-card">
-      <div class="update-card-header">
-        <div class="update-card-copy">
-          <span class="section-label">更新内容</span>
-          <div id="update-card-version" class="update-card-version"></div>
-          <p id="update-card-summary" class="update-card-summary"></p>
-        </div>
-        <button id="btn-open-release" class="btn btn-primary btn-sm" type="button">前往更新</button>
-      </div>
-      <div id="update-release-list" class="update-release-list"></div>
-    </div>
-  </section>
 
   <section id="data-section">
     <div id="settings-card" class="data-card">
@@ -522,9 +507,9 @@
       <span id="steps-progress" class="steps-progress">0 / 9</span>
     </div>
     <div class="steps-list">
-      <div class="step-row" data-step="1" hidden>
+      <div class="step-row" data-step="1">
         <div class="step-indicator" data-step="1"><span class="step-num">1</span></div>
-        <button class="step-btn" data-step="1">获取 OAuth 链接</button>
+        <button class="step-btn" data-step="1">清理 ChatGPT 登录残留</button>
         <span class="step-status" data-step="1"></span>
       </div>
       <div class="step-row" data-step="2">
@@ -567,7 +552,7 @@
         <button class="step-btn" data-step="9">平台回调验证</button>
         <span class="step-status" data-step="9"></span>
       </div>
-      <div class="step-row" data-step="10">
+      <div class="step-row" data-step="10" hidden>
         <div class="step-indicator" data-step="10"><span class="step-num">10</span></div>
         <button class="step-btn" data-step="10">清理 ChatGPT 登录残留</button>
         <span class="step-status" data-step="10"></span>
@@ -609,7 +594,6 @@
   <input id="input-import-settings-file" type="file" accept=".json,application/json" hidden />
   <script src="../hotmail-utils.js"></script>
   <script src="../luckmail-utils.js"></script>
-  <script src="update-service.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 

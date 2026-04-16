@@ -2,3 +2,21 @@
 
 /.github
 /_metadata/
+
+# Local worktrees and diagnostics
+/pr-worktree/
+*.log
+
+# Local dependencies and build output
+/node_modules/
+/dist/
+/build/
+/coverage/
+
+# Local secrets/config
+.env
+.env.*
+
+# Packaged extension artifacts
+*.zip
+*.crx

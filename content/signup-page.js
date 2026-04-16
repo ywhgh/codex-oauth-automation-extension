@@ -78,9 +78,9 @@ const VERIFICATION_CODE_INPUT_SELECTOR = [
   'input[inputmode="numeric"]',
 ].join(', ');
 
-const ONE_TIME_CODE_LOGIN_PATTERN = /使用一次性验证码登录|改用(?:一次性)?验证码(?:登录)?|使用验证码登录|一次性验证码|验证码登录|one[-\s]*time\s*(?:passcode|password|code)|use\s+(?:a\s+)?one[-\s]*time\s*(?:passcode|password|code)(?:\s+instead)?|use\s+(?:a\s+)?code(?:\s+instead)?|sign\s+in\s+with\s+(?:email|code)|email\s+(?:me\s+)?(?:a\s+)?code/i;
+const ONE_TIME_CODE_LOGIN_PATTERN = /使用一次性验证码登录|改用(?:一次性)?验证码(?:登录)?|使用验证码登录|一次性验证码|验证码登录|用(?:邮箱|电子邮件|邮件)(?:验证码|代码)登录|获取(?:邮箱|邮件)?验证码|发送(?:登录)?验证码|one[-\s]*time\s*(?:passcode|password|code)|use\s+(?:a\s+)?one[-\s]*time\s*(?:passcode|password|code)(?:\s+instead)?|use\s+(?:a\s+)?code(?:\s+instead)?|sign\s+in\s+with\s+(?:email|code)|email\s+(?:me\s+)?(?:a\s+)?code/i;
 
-const RESEND_VERIFICATION_CODE_PATTERN = /重新发送(?:验证码)?|再次发送(?:验证码)?|重发(?:验证码)?|未收到(?:验证码|邮件)|resend(?:\s+code)?|send\s+(?:a\s+)?new\s+code|send\s+(?:it\s+)?again|request\s+(?:a\s+)?new\s+code|didn'?t\s+receive/i;
+const RESEND_VERIFICATION_CODE_PATTERN = /重新发送(?:验证码|邮件)?|再次发送(?:验证码|邮件)?|重发(?:验证码|未收到的验证码|邮件)|重新获取(?:验证码|代码)|发送新(?:验证码|代码)|未收到(?:验证码|代码|邮件)|resend(?:\s+code)?|send\s+(?:a\s+)?new\s+code|send\s+(?:it\s+)?again|request\s+(?:a\s+)?new\s+code|didn'?t\s+receive/i;
 
 function isVisibleElement(el) {
   if (!el) return false;
@@ -249,14 +249,130 @@ async function waitForChatGptSignupTrigger(timeout = 15000) {
   throw new Error('未找到 ChatGPT 注册入口。URL: ' + location.href);
 }
 
+function isElementClickTargetAtPoint(el, topElement) {
+  if (!el || !topElement) return false;
+  if (topElement === el || el.contains?.(topElement)) return true;
+
+  const tagName = String(topElement.tagName || '').toLowerCase();
+  if (tagName === 'label' && topElement.contains?.(el)) return true;
+
+  const id = el.id || '';
+  if (id && topElement.getAttribute?.('for') === id) return true;
+
+  const closestAction = topElement.closest?.('button, a, [role="button"], [role="link"], label');
+  return closestAction === el
+    || Boolean(closestAction?.contains?.(el) && String(closestAction.tagName || '').toLowerCase() === 'label');
+}
+
+function describeBlockingElement(el) {
+  if (!el) return '';
+  const parts = [String(el.tagName || '').toLowerCase()].filter(Boolean);
+  if (el.id) parts.push(`#${el.id}`);
+  const className = String(el.className || '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 3)
+    .join('.');
+  if (className) parts.push(`.${className}`);
+  const text = (el.getAttribute?.('aria-label') || el.getAttribute?.('title') || el.textContent || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 60);
+  return `${parts.join('')}${text ? ` "${text}"` : ''}`;
+}
+
+function getClickPointCandidates(rect) {
+  const left = Math.max(0, Math.min(window.innerWidth - 1, rect.left));
+  const right = Math.max(0, Math.min(window.innerWidth - 1, rect.right));
+  const top = Math.max(0, Math.min(window.innerHeight - 1, rect.top));
+  const bottom = Math.max(0, Math.min(window.innerHeight - 1, rect.bottom));
+  const width = Math.max(1, right - left);
+  const height = Math.max(1, bottom - top);
+
+  return [
+    [0.5, 0.5],
+    [0.25, 0.5],
+    [0.75, 0.5],
+    [0.5, 0.25],
+    [0.5, 0.75],
+    [0.15, 0.5],
+    [0.85, 0.5],
+    [0.5, 0.15],
+    [0.5, 0.85],
+  ].map(([xRatio, yRatio]) => ({
+    x: Math.max(0, Math.min(window.innerWidth - 1, Math.round(left + width * xRatio))),
+    y: Math.max(0, Math.min(window.innerHeight - 1, Math.round(top + height * yRatio))),
+  }));
+}
+
+function getBestElementClickPoint(el) {
+  const rect = el?.getBoundingClientRect?.();
+  if (!rect || !rect.width || !rect.height) {
+    throw new Error('目标按钮没有可点击尺寸。URL: ' + location.href);
+  }
+
+  const candidates = getClickPointCandidates(rect);
+  let fallback = null;
+
+  for (const point of candidates) {
+    const stack = typeof document.elementsFromPoint === 'function'
+      ? document.elementsFromPoint(point.x, point.y)
+      : [document.elementFromPoint(point.x, point.y)].filter(Boolean);
+    const topElement = stack[0] || null;
+    const reachable = stack.some((candidate) => isElementClickTargetAtPoint(el, candidate));
+
+    if (isElementClickTargetAtPoint(el, topElement)) {
+      return {
+        ...point,
+        obstructed: false,
+        blockingElement: null,
+      };
+    }
+
+    if (!fallback || reachable) {
+      fallback = {
+        ...point,
+        obstructed: true,
+        blockingElement: topElement,
+        reachable,
+      };
+    }
+  }
+
+  return fallback || {
+    x: Math.round(rect.left + rect.width / 2),
+    y: Math.round(rect.top + rect.height / 2),
+    obstructed: true,
+    blockingElement: document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2) || null,
+    reachable: false,
+  };
+}
+
+function getElementObstructionInfo(el) {
+  try {
+    const point = getBestElementClickPoint(el);
+    return {
+      obstructed: Boolean(point.obstructed),
+      blockingElement: point.blockingElement ? describeBlockingElement(point.blockingElement) : '',
+      point,
+    };
+  } catch {
+    return {
+      obstructed: false,
+      blockingElement: '',
+      point: null,
+    };
+  }
+}
+
 function dispatchPointerClick(el) {
-  const rect = el.getBoundingClientRect();
+  const point = getBestElementClickPoint(el);
   const eventInit = {
     bubbles: true,
     cancelable: true,
     view: window,
-    clientX: rect.left + rect.width / 2,
-    clientY: rect.top + rect.height / 2,
+    clientX: point.x,
+    clientY: point.y,
   };
 
   for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
@@ -272,18 +388,26 @@ function getElementClickRect(el) {
   if (!rect || !rect.width || !rect.height) {
     throw new Error('目标按钮没有可点击尺寸。URL: ' + location.href);
   }
+  const point = getBestElementClickPoint(el);
 
   return {
     left: rect.left,
     top: rect.top,
     width: rect.width,
     height: rect.height,
-    centerX: rect.left + (rect.width / 2),
-    centerY: rect.top + (rect.height / 2),
+    centerX: point.x,
+    centerY: point.y,
+    obstructed: Boolean(point.obstructed),
+    blockingElement: point.blockingElement ? describeBlockingElement(point.blockingElement) : '',
   };
 }
 
 async function requestDebuggerClick(el, label = '调试器兜底点击') {
+  const obstruction = getElementObstructionInfo(el);
+  if (obstruction.obstructed) {
+    log(`${label}：按钮坐标被 ${obstruction.blockingElement || '未知弹窗/浮层'} 遮挡，已改用可识别坐标兜底。`, 'warn');
+  }
+
   const response = await chrome.runtime.sendMessage({
     type: 'DEBUGGER_CLICK',
     source: SCRIPT_SOURCE,
@@ -446,12 +570,15 @@ const SIGNUP_EMAIL_INPUT_SELECTOR = [
 
 const SIGNUP_ACTION_SELECTOR = [
   'button',
+  'a',
   '[role="button"]',
+  '[role="link"]',
+  '[data-dd-action-name]',
   'input[type="button"]',
   'input[type="submit"]',
 ].join(', ');
 
-const SIGNUP_CONTINUE_PATTERN = /continue|next|submit|sign\s*up|create|register|继续|下一步|注册|创建/i;
+const SIGNUP_CONTINUE_PATTERN = /continue|next|submit|sign\s*up|create(?:\s*(?:account|free\s*account))?|register|finish|done|agree|confirm|verify|authorize|继续|下一步|提交|注册|创建|完成|同意|确认|确定|验证|授权/i;
 const SOCIAL_AUTH_ACTION_PATTERN = /google|apple|phone|microsoft|github|sso|手机号|手机|电话/i;
 
 function getVisibleElements(selector, root = document) {
@@ -498,10 +625,20 @@ function findSignupSubmitAction(pattern = SIGNUP_CONTINUE_PATTERN, options = {})
 
   const scored = candidates.map((el, index) => {
     const text = getActionText(el);
+    const tagName = String(el.tagName || '').toLowerCase();
+    const role = String(el.getAttribute?.('role') || '').toLowerCase();
     const type = String(el.getAttribute?.('type') || el.type || '').toLowerCase();
+    const ddActionName = el.getAttribute?.('data-dd-action-name') || '';
+    const likelyAction = ['button', 'a', 'input'].includes(tagName)
+      || role === 'button'
+      || role === 'link'
+      || el.tabIndex >= 0
+      || typeof el.onclick === 'function';
     let score = 0;
 
+    if (!likelyAction) return { el, score, index };
     if (pattern.test(text)) score += 40;
+    if (ddActionName && pattern.test(ddActionName)) score += 30;
     if (type === 'submit') score += 20;
     if (el.tagName === 'BUTTON') score += 5;
 
@@ -539,6 +676,11 @@ async function clickSignupAction(action, label = '按钮') {
   action.scrollIntoView?.({ block: 'center', inline: 'center' });
   action.focus?.();
   await humanPause(250, 700);
+
+  const obstruction = getElementObstructionInfo(action);
+  if (obstruction.obstructed) {
+    log(`${label}当前被 ${obstruction.blockingElement || '弹窗/浮层'} 遮挡，将使用 DOM 事件兜底触发。`, 'warn');
+  }
 
   try {
     dispatchPointerClick(action);
@@ -703,9 +845,14 @@ const INVALID_VERIFICATION_CODE_PATTERN = /代码不正确|验证码不正确|�
 const VERIFICATION_PAGE_PATTERN = /检查您的收件箱|输入我们刚刚向|重新发送电子邮件|重新发送验证码|代码不正确|email\s+verification|check\s+your\s+inbox|enter\s+the\s+code|we\s+just\s+sent|we\s+emailed|resend/i;
 const OAUTH_CONSENT_PAGE_PATTERN = /使用\s*ChatGPT\s*登录到\s*Codex|sign\s+in\s+to\s+codex(?:\s+with\s+chatgpt)?|login\s+to\s+codex|log\s+in\s+to\s+codex|authorize|授权/i;
 const OAUTH_CONSENT_FORM_SELECTOR = 'form[action*="/sign-in-with-chatgpt/" i][action*="/consent" i]';
-const CONTINUE_ACTION_PATTERN = /继续|continue/i;
+const CONTINUE_ACTION_PATTERN = /继续|下一步|同意|授权|确认|确定|允许|continue|next|agree|allow|authorize|confirm/i;
 const ADD_PHONE_PAGE_PATTERN = /add[\s-]*phone|添加手机号|手机号码|手机号|phone\s+number|telephone/i;
 const STEP5_SUBMIT_ERROR_PATTERN = /无法根据该信息创建帐户|请重试|unable\s+to\s+create\s+(?:your\s+)?account|couldn'?t\s+create\s+(?:your\s+)?account|something\s+went\s+wrong|invalid\s+(?:birthday|birth|date)|生日|出生日期/i;
+const STEP5_CONSENT_PAGE_PATTERN = /i\s+agree\s+to\s+all|all\s+of\s+the\s+following|collection\s+and\s+use\s+of\s+personal\s+information|third[-\s]*party\s+provision\s+of\s+personal\s+information|overseas\s+transfer\s+of\s+personal\s+information|personal\s+information\s*\(\s*mandatory\s*\)|korea\s+addendum|please\s+accept\s+to\s+continue|我同意以下所有|同意以下所有|以下所有各项|收集和使用个人信息|向第三方提供个人信息|向海外传输个人信息|个人信息\s*（?\s*强制\s*）?|请接受以继续|请同意/i;
+const STEP5_CONSENT_AGREE_ALL_PATTERN = /i\s+agree\s+to\s+all|all\s+of\s+the\s+following|我同意.*(?:所有|全部)|同意以下所有|以下所有各项|全部同意|全选/i;
+const STEP5_CONSENT_REQUIRED_PATTERN = /i\s+agree\s+to\s+all|all\s+of\s+the\s+following|collection\s+and\s+use\s+of\s+personal\s+information|third[-\s]*party\s+provision\s+of\s+personal\s+information|overseas\s+transfer\s+of\s+personal\s+information|personal\s+information\s*\(\s*mandatory\s*\)|mandatory|required|我同意.*(?:所有|全部)|同意以下所有|以下所有各项|收集和使用个人信息|向第三方提供个人信息|向海外传输个人信息|个人信息\s*（?\s*强制\s*）?|强制|必需|必填|必须/i;
+const STEP5_CONSENT_OPTIONAL_PATTERN = /optional|marketing|newsletter|promotion|promotional|advertising|可选|营销|推广|促销|广告|订阅/i;
+const STEP5_CONSENT_ERROR_PATTERN = /please\s+accept\s+to\s+continue|please\s+accept|must\s+accept|accept\s+.*continue|agree\s+.*continue|required\s+.*accept|required\s+.*agree|请接受以继续|请先接受|请同意|必须(?:接受|同意)|需要(?:接受|同意)|请勾选/i;
 const AUTH_TIMEOUT_ERROR_TITLE_PATTERN = /糟糕，出错了|something\s+went\s+wrong|oops/i;
 const AUTH_TIMEOUT_ERROR_DETAIL_PATTERN = /operation\s+timed\s+out|timed\s+out|请求超时|操作超时/i;
 const SIGNUP_EMAIL_EXISTS_PATTERN = /与此电子邮件地址相关联的帐户已存在|account\s+associated\s+with\s+this\s+email\s+address\s+already\s+exists|email\s+address.*already\s+exists/i;
@@ -780,14 +927,14 @@ function getPrimaryContinueButton() {
   const consentForm = getOAuthConsentForm();
   if (consentForm) {
     const formButtons = Array.from(
-      consentForm.querySelectorAll('button[type="submit"], input[type="submit"], [role="button"]')
+      consentForm.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a, [role="link"]')
     );
 
     const formContinueButton = formButtons.find((el) => {
       if (!isVisibleElement(el)) return false;
 
       const ddActionName = el.getAttribute?.('data-dd-action-name') || '';
-      return ddActionName === 'Continue' || CONTINUE_ACTION_PATTERN.test(getActionText(el));
+      return /continue|agree|allow|authorize|confirm/i.test(ddActionName) || CONTINUE_ACTION_PATTERN.test(getActionText(el));
     });
     if (formContinueButton) {
       return formContinueButton;
@@ -800,18 +947,18 @@ function getPrimaryContinueButton() {
   }
 
   const continueBtn = document.querySelector(
-    `${OAUTH_CONSENT_FORM_SELECTOR} button[type="submit"], button[type="submit"][data-dd-action-name="Continue"], button[type="submit"]._primary_3rdp0_107`
+    `${OAUTH_CONSENT_FORM_SELECTOR} button[type="submit"], ${OAUTH_CONSENT_FORM_SELECTOR} input[type="submit"], button[type="submit"][data-dd-action-name="Continue"], button[type="submit"]._primary_3rdp0_107`
   );
   if (continueBtn && isVisibleElement(continueBtn)) {
     return continueBtn;
   }
 
-  const buttons = document.querySelectorAll('button, [role="button"]');
+  const buttons = document.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a, [role="link"]');
   return Array.from(buttons).find((el) => {
     if (!isVisibleElement(el)) return false;
 
     const ddActionName = el.getAttribute?.('data-dd-action-name') || '';
-    return ddActionName === 'Continue' || CONTINUE_ACTION_PATTERN.test(getActionText(el));
+    return /continue|agree|allow|authorize|confirm/i.test(ddActionName) || CONTINUE_ACTION_PATTERN.test(getActionText(el));
   }) || null;
 }
 
@@ -1116,7 +1263,7 @@ function setHiddenBirthdayValue(year, month, day) {
   return true;
 }
 
-function getStep5ErrorText() {
+function getStep5VisibleFeedbackTexts() {
   const messages = [];
   const selectors = [
     '.react-aria-FieldError',
@@ -1151,6 +1298,270 @@ function getStep5ErrorText() {
     }
   }
 
+  return messages;
+}
+
+function getInlineTextAfterElement(el) {
+  const parts = [];
+  let node = el?.nextSibling || null;
+  let scanned = 0;
+
+  while (node && scanned < 10) {
+    scanned += 1;
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (node.matches?.('input[type="checkbox"], [role="checkbox"], button, input[type="submit"]')) break;
+      parts.push(node.innerText || node.textContent || '');
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      parts.push(node.textContent || '');
+    }
+    node = node.nextSibling;
+  }
+
+  return normalizeInlineText(parts.join(' '));
+}
+
+function getNearestCheckboxBlockText(el) {
+  let parent = el?.parentElement || null;
+
+  while (parent && parent !== document.body) {
+    const checkboxCount = parent.querySelectorAll?.('input[type="checkbox"], [role="checkbox"]').length || 0;
+    const text = normalizeInlineText(parent.innerText || parent.textContent || '');
+    if (text && checkboxCount <= 1 && text.length <= 600) {
+      return text;
+    }
+    parent = parent.parentElement;
+  }
+
+  return '';
+}
+
+function getStep5ConsentCheckboxText(el) {
+  const parts = [getActionText(el)];
+
+  const id = el?.id || '';
+  if (id) {
+    const label = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+    if (label) {
+      parts.push(label.innerText || label.textContent || '');
+    }
+  }
+
+  const wrappingLabel = el?.closest?.('label');
+  if (wrappingLabel) {
+    parts.push(wrappingLabel.innerText || wrappingLabel.textContent || '');
+  }
+
+  parts.push(getInlineTextAfterElement(el));
+  parts.push(getNearestCheckboxBlockText(el));
+
+  return normalizeInlineText(parts.join(' '));
+}
+
+function isStep5CheckboxChecked(el) {
+  if (!el) return false;
+  if ('checked' in el) return Boolean(el.checked);
+  return el.getAttribute?.('aria-checked') === 'true'
+    || el.getAttribute?.('data-state') === 'checked';
+}
+
+function setStep5CheckboxChecked(el) {
+  if (!el) return;
+
+  if ('checked' in el) {
+    const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'checked');
+    if (descriptor?.set) {
+      descriptor.set.call(el, true);
+    } else {
+      el.checked = true;
+    }
+  }
+
+  if (el.getAttribute?.('role') === 'checkbox') {
+    el.setAttribute('aria-checked', 'true');
+    el.setAttribute('data-state', 'checked');
+  }
+
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function getStep5CheckboxClickTarget(el) {
+  const wrappingLabel = el?.closest?.('label');
+  if (wrappingLabel && isVisibleElement(wrappingLabel)) return wrappingLabel;
+
+  const id = el?.id || '';
+  if (id) {
+    const label = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+    if (label && isVisibleElement(label)) return label;
+  }
+
+  return el;
+}
+
+function getStep5ConsentCheckboxItems() {
+  return Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]'))
+    .filter((el) => isVisibleElement(el))
+    .filter((el) => !el.disabled && el.getAttribute?.('aria-disabled') !== 'true')
+    .map((el, index) => ({
+      el,
+      index,
+      text: getStep5ConsentCheckboxText(el),
+    }));
+}
+
+function findStep5RequiredConsentCheckboxes() {
+  const checkboxItems = getStep5ConsentCheckboxItems();
+
+  if (!checkboxItems.length) return [];
+
+  const pageText = getPageTextSnapshot();
+  const consentUiVisible = STEP5_CONSENT_PAGE_PATTERN.test(pageText);
+  const fallbackToAllVisible = consentUiVisible && checkboxItems.length <= 6;
+
+  return checkboxItems
+    .map((item) => {
+      const { el, index, text } = item;
+      const required = STEP5_CONSENT_REQUIRED_PATTERN.test(text);
+      const optional = STEP5_CONSENT_OPTIONAL_PATTERN.test(text);
+      const agreeAll = STEP5_CONSENT_AGREE_ALL_PATTERN.test(text);
+      let score = 0;
+      if (agreeAll) score += 100;
+      if (required) score += 50;
+      if (STEP5_CONSENT_PAGE_PATTERN.test(text)) score += 20;
+      if (fallbackToAllVisible && !optional) score += 10;
+
+      return {
+        el,
+        index,
+        text,
+        score,
+        include: (required || STEP5_CONSENT_PAGE_PATTERN.test(text) || (fallbackToAllVisible && !optional)),
+      };
+    })
+    .filter((item) => item.include)
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+}
+
+async function clickStep5ConsentCheckbox(item) {
+  const { el, text } = item;
+  if (isStep5CheckboxChecked(el)) return false;
+
+  const target = getStep5CheckboxClickTarget(el);
+  try {
+    await clickSignupAction(target, 'Step 5 consent checkbox');
+  } catch (err) {
+    log(`步骤 5：同意项点击失败，改用输入框点击：${err.message}`, 'warn');
+    simulateClick(el);
+  }
+
+  await sleep(180);
+  if (!isStep5CheckboxChecked(el) && target !== el) {
+    try {
+      simulateClick(el);
+      await sleep(120);
+    } catch (err) {
+      log(`步骤 5：同意项二次点击失败：${err.message}`, 'warn');
+    }
+  }
+
+  if (!isStep5CheckboxChecked(el)) {
+    setStep5CheckboxChecked(el);
+    await sleep(120);
+  }
+
+  if (!isStep5CheckboxChecked(el)) {
+    throw new Error(`步骤 5：未能勾选必需同意项：${text || 'unknown consent checkbox'}`);
+  }
+
+  return true;
+}
+
+function shouldUseStep5FirstConsentOnly(items) {
+  if (!items || items.length < 2) return false;
+  const ageInput = findVisibleAgeInput();
+  if (!ageInput) return false;
+
+  const firstText = items[0]?.text || '';
+  const pageText = getPageTextSnapshot();
+  return STEP5_CONSENT_AGREE_ALL_PATTERN.test(firstText)
+    || (
+      /你的年龄是多少|年龄|how\s+old\s+are\s+you|age/i.test(pageText)
+      && STEP5_CONSENT_AGREE_ALL_PATTERN.test(pageText)
+      && items.length <= 6
+    );
+}
+
+async function waitForStep5ConsentCascade(timeout = 3500) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    throwIfStopped();
+    const remaining = findStep5RequiredConsentCheckboxes()
+      .filter((item) => !isStep5CheckboxChecked(item.el));
+    if (!remaining.length) return remaining;
+    await sleep(150);
+  }
+
+  return findStep5RequiredConsentCheckboxes()
+    .filter((item) => !isStep5CheckboxChecked(item.el));
+}
+
+async function acceptStep5RequiredConsents() {
+  let changed = 0;
+  let total = 0;
+
+  const initialItems = getStep5ConsentCheckboxItems();
+  if (shouldUseStep5FirstConsentOnly(initialItems)) {
+    const requiredItems = findStep5RequiredConsentCheckboxes();
+    total = requiredItems.length || initialItems.length;
+    const firstItem = initialItems[0];
+
+    if (!isStep5CheckboxChecked(firstItem.el)) {
+      const checked = await clickStep5ConsentCheckbox(firstItem);
+      if (checked) changed += 1;
+    }
+
+    const remaining = await waitForStep5ConsentCascade();
+    log(`步骤 5：检测到年龄页全选同意项，仅点击第一个选项；已勾选 ${changed} 个，剩余 ${remaining.length} 个。`);
+    return { total, changed, remaining, mode: 'first-option-cascade' };
+  }
+
+  for (let pass = 0; pass < 2; pass++) {
+    throwIfStopped();
+    const items = findStep5RequiredConsentCheckboxes();
+    if (pass === 0) {
+      total = items.length;
+    }
+
+    let passChanged = 0;
+    for (const item of items) {
+      if (isStep5CheckboxChecked(item.el)) continue;
+      const checked = await clickStep5ConsentCheckbox(item);
+      if (checked) {
+        changed += 1;
+        passChanged += 1;
+      }
+    }
+
+    if (!passChanged) break;
+    await sleep(250);
+  }
+
+  const remaining = findStep5RequiredConsentCheckboxes()
+    .filter((item) => !isStep5CheckboxChecked(item.el));
+
+  if (total > 0) {
+    log(`步骤 5：检测到隐私/个人信息同意项 ${total} 个，已勾选 ${changed} 个，剩余 ${remaining.length} 个。`);
+  }
+
+  return { total, changed, remaining };
+}
+
+function getStep5ConsentErrorText() {
+  return getStep5VisibleFeedbackTexts().find((text) => STEP5_CONSENT_ERROR_PATTERN.test(text)) || '';
+}
+
+function getStep5ErrorText() {
+  const messages = getStep5VisibleFeedbackTexts();
   return messages.find((text) => STEP5_SUBMIT_ERROR_PATTERN.test(text)) || '';
 }
 
@@ -1159,6 +1570,11 @@ async function waitForStep5SubmitOutcome(timeout = 15000) {
 
   while (Date.now() - start < timeout) {
     throwIfStopped();
+
+    const consentErrorText = getStep5ConsentErrorText();
+    if (consentErrorText) {
+      return { consentRequired: true, errorText: consentErrorText };
+    }
 
     const errorText = getStep5ErrorText();
     if (errorText) {
@@ -1174,6 +1590,11 @@ async function waitForStep5SubmitOutcome(timeout = 15000) {
     }
 
     await sleep(150);
+  }
+
+  const consentErrorText = getStep5ConsentErrorText();
+  if (consentErrorText) {
+    return { consentRequired: true, errorText: consentErrorText };
   }
 
   const errorText = getStep5ErrorText();
@@ -1202,11 +1623,11 @@ function getSignupPasswordSubmitButton({ allowDisabled = false } = {}) {
     return direct;
   }
 
-  const candidates = document.querySelectorAll('button, [role="button"]');
+  const candidates = document.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a, [role="link"]');
   return Array.from(candidates).find((el) => {
     if (!isVisibleElement(el) || (!allowDisabled && !isActionEnabled(el))) return false;
     const text = getActionText(el);
-    return /继续|continue|submit|创建|create/i.test(text);
+    return /继续|下一步|提交|确认|确定|continue|next|submit|创建|create|confirm/i.test(text);
   }) || null;
 }
 
@@ -1216,11 +1637,11 @@ function getAuthRetryButton({ allowDisabled = false } = {}) {
     return direct;
   }
 
-  const candidates = document.querySelectorAll('button, [role="button"]');
+  const candidates = document.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a, [role="link"]');
   return Array.from(candidates).find((el) => {
     if (!isVisibleElement(el) || (!allowDisabled && !isActionEnabled(el))) return false;
     const text = getActionText(el);
-    return /重试|try\s+again/i.test(text);
+    return /重试|再试一次|重新尝试|try\s+again|retry/i.test(text);
   }) || null;
 }
 
@@ -1292,7 +1713,7 @@ function getLoginSubmitButton({ allowDisabled = false } = {}) {
     if (!isVisibleElement(el) || (!allowDisabled && !isActionEnabled(el))) return false;
     const text = getActionText(el);
     if (!text || ONE_TIME_CODE_LOGIN_PATTERN.test(text)) return false;
-    return /continue|next|submit|sign\s*in|log\s*in|继续|下一步|登录/i.test(text);
+    return /continue|next|submit|sign\s*in|log\s*in|confirm|继续|下一步|提交|确认|确定|登录/i.test(text);
   }) || null;
 }
 
@@ -2112,6 +2533,7 @@ async function step8_findAndClick() {
 
 function getStep8State() {
   const continueBtn = getPrimaryContinueButton();
+  const obstruction = continueBtn ? getElementObstructionInfo(continueBtn) : null;
   const state = {
     url: location.href,
     consentPage: isOAuthConsentPage(),
@@ -2121,6 +2543,8 @@ function getStep8State() {
     buttonFound: Boolean(continueBtn),
     buttonEnabled: isButtonEnabled(continueBtn),
     buttonText: continueBtn ? getActionText(continueBtn) : '',
+    buttonObstructed: Boolean(obstruction?.obstructed),
+    blockingElement: obstruction?.blockingElement || '',
   };
 
   if (continueBtn) {
@@ -2179,6 +2603,10 @@ async function prepareStep8ContinueButton(options = {}) {
   continueBtn.scrollIntoView({ behavior: 'auto', block: 'center' });
   continueBtn.focus();
   await waitForStableButtonRect(continueBtn);
+  const obstruction = getElementObstructionInfo(continueBtn);
+  if (obstruction.obstructed) {
+    log(`步骤 8：“继续”按钮当前被 ${obstruction.blockingElement || '弹窗/浮层'} 遮挡，仍会通过表单/DOM 策略识别并尝试继续。`, 'warn');
+  }
   return continueBtn;
 }
 
@@ -2258,14 +2686,17 @@ function getSerializableRect(el) {
   if (!rect.width || !rect.height) {
     throw new Error('滚动后“继续”按钮没有可点击尺寸。URL: ' + location.href);
   }
+  const point = getBestElementClickPoint(el);
 
   return {
     left: rect.left,
     top: rect.top,
     width: rect.width,
     height: rect.height,
-    centerX: rect.left + (rect.width / 2),
-    centerY: rect.top + (rect.height / 2),
+    centerX: point.x,
+    centerY: point.y,
+    obstructed: Boolean(point.obstructed),
+    blockingElement: point.blockingElement ? describeBlockingElement(point.blockingElement) : '',
   };
 }
 
@@ -2463,10 +2894,16 @@ async function step5_fillNameBirthday(payload) {
     throw new Error('未找到生日或年龄输入项。URL: ' + location.href);
   }
 
+  await sleep(300);
+  const consentResult = await acceptStep5RequiredConsents();
+  if (consentResult.remaining.length) {
+    throw new Error(`步骤 5：仍有 ${consentResult.remaining.length} 个必需同意项未勾选，无法提交。`);
+  }
+
   // Click "完成帐户创建" button
   await sleep(500);
-  const completeBtn = findSignupSubmitAction(/完成|create|continue|finish|done|agree/i, { allowDisabled: true })
-    || await waitForElementByText('button', /完成|create|continue|finish|done|agree/i, 5000).catch(() => null);
+  let completeBtn = findSignupSubmitAction(/完成|完成(?:帐户|账户|账号)创建|创建(?:帐户|账户|账号)|提交|继续|同意|确认|确定|create(?:\s*account)?|continue|finish|done|agree|submit|confirm/i, { allowDisabled: true })
+    || await waitForElementByText('button', /完成|完成(?:帐户|账户|账号)创建|创建(?:帐户|账户|账号)|提交|继续|同意|确认|确定|create(?:\s*account)?|continue|finish|done|agree|submit|confirm/i, 5000).catch(() => null);
   if (!completeBtn) {
     throw new Error('未找到“完成帐户创建”按钮。URL: ' + location.href);
   }
@@ -2475,7 +2912,30 @@ async function step5_fillNameBirthday(payload) {
   await clickSignupAction(completeBtn, '完成帐户创建按钮');
   log('步骤 5：已点击“完成帐户创建”，正在等待页面结果...');
 
-  const outcome = await waitForStep5SubmitOutcome();
+  let outcome = await waitForStep5SubmitOutcome();
+  if (outcome.consentRequired) {
+    log(`步骤 5：页面要求先确认隐私/个人信息同意项，正在补勾并重试：${outcome.errorText}`, 'warn');
+    const retryConsent = await acceptStep5RequiredConsents();
+    if (!retryConsent.total || retryConsent.remaining.length) {
+      throw new Error(`步骤 5：${outcome.errorText}`);
+    }
+
+    completeBtn = findSignupSubmitAction(/完成|完成(?:帐户|账户|账号)创建|创建(?:帐户|账户|账号)|提交|继续|同意|确认|确定|create(?:\s*account)?|continue|finish|done|agree|submit|confirm/i, { allowDisabled: true })
+      || await waitForElementByText('button', /完成|完成(?:帐户|账户|账号)创建|创建(?:帐户|账户|账号)|提交|继续|同意|确认|确定|create(?:\s*account)?|continue|finish|done|agree|submit|confirm/i, 5000).catch(() => null);
+    if (!completeBtn) {
+      throw new Error('未找到“完成帐户创建”按钮。URL: ' + location.href);
+    }
+
+    await waitForSignupActionEnabled(completeBtn, 15000, '完成帐户创建按钮');
+    await clickSignupAction(completeBtn, '完成帐户创建按钮');
+    log('步骤 5：已补勾同意项并重新点击“完成帐户创建”，正在等待页面结果...');
+    outcome = await waitForStep5SubmitOutcome();
+  }
+
+  if (outcome.consentRequired) {
+    throw new Error(`步骤 5：${outcome.errorText}`);
+  }
+
   if (outcome.invalidProfile) {
     throw new Error(`步骤 5：${outcome.errorText}`);
   }

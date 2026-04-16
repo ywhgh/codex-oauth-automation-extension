@@ -31,7 +31,7 @@
       );
 
     if (isSubmitButton && isEmailVerificationRoute) {
-      return { method: 'requestSubmit' };
+      return { method: 'click' };
     }
 
     return { method: 'click' };
