@@ -3,8 +3,49 @@
 
 console.log('[MultiPage:signup-page] Content script loaded on', location.href);
 
+const runtimeApi = typeof getExtensionRuntime === 'function'
+  ? getExtensionRuntime()
+  : ((typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime)
+    ? globalThis.browser.runtime
+    : globalThis.chrome?.runtime);
+
+function escapePatternKeyword(text) {
+  return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildKeywordPattern(keywords, flags = 'iu') {
+  return new RegExp(
+    keywords
+      .map((keyword) => escapePatternKeyword(keyword))
+      .join('|'),
+    flags
+  );
+}
+
+function mergePatterns(...patterns) {
+  const validPatterns = patterns.filter(Boolean);
+  const flags = Array.from(new Set(validPatterns.flatMap((pattern) => String(pattern.flags || '').split('')))).join('');
+  return new RegExp(validPatterns.map((pattern) => pattern.source).join('|'), flags || 'i');
+}
+
+function normalizePatternText(value) {
+  const raw = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+
+  try {
+    const folded = raw
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return folded && folded !== raw ? `${raw} ${folded}` : raw;
+  } catch {
+    return raw;
+  }
+}
+
 // Listen for commands from Background
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+runtimeApi?.onMessage?.addListener((message, sender, sendResponse) => {
   if (
     message.type === 'EXECUTE_STEP'
     || message.type === 'FILL_CODE'
@@ -82,6 +123,100 @@ const ONE_TIME_CODE_LOGIN_PATTERN = /使用一次性验证码登录|改用(?:一
 
 const RESEND_VERIFICATION_CODE_PATTERN = /重新发送(?:验证码|邮件)?|再次发送(?:验证码|邮件)?|重发(?:验证码|未收到的验证码|邮件)|重新获取(?:验证码|代码)|发送新(?:验证码|代码)|未收到(?:验证码|代码|邮件)|resend(?:\s+code)?|send\s+(?:a\s+)?new\s+code|send\s+(?:it\s+)?again|request\s+(?:a\s+)?new\s+code|didn'?t\s+receive/i;
 
+const EXTRA_ONE_TIME_CODE_LOGIN_PATTERN = buildKeywordPattern([
+  'iniciar sesion con codigo',
+  'usar un codigo',
+  'codigo de un solo uso',
+  'continuer avec un code',
+  'se connecter avec un code',
+  'utiliser un code',
+  'mit code anmelden',
+  'code verwenden',
+  'einmalcode',
+  'entrar com codigo',
+  'usar um codigo',
+  'codigo de uso unico',
+  'accedi con codice',
+  'usa un codice',
+  'codice monouso',
+  'войти по коду',
+  'одноразовый код',
+  'код из email',
+  'コードでログイン',
+  'ワンタイムコード',
+  'メールでコード',
+  'log masuk dengan kod',
+  'guna kod sekali guna',
+  'kod sekali guna',
+  'e-mel saya kod',
+  '코드로 로그인',
+  '일회용 코드',
+  '이메일 코드',
+  'kodla giris',
+  'tek kullanimlik kod'
+]);
+
+const EXTRA_RESEND_VERIFICATION_CODE_PATTERN = buildKeywordPattern([
+  'reenviar codigo',
+  'reenviar correo',
+  'solicitar un nuevo codigo',
+  'renvoyer le code',
+  'renvoyer un code',
+  'envoyer un nouveau code',
+  'code erneut senden',
+  'neuen code senden',
+  'codigo novamente',
+  'invia di nuovo il codice',
+  'reinvia codice',
+  'отправить код повторно',
+  'получить новый код',
+  'コードを再送信',
+  '新しいコードを送信',
+  'hantar semula kod',
+  'minta kod baharu',
+  'hantar kod baharu',
+  '코드 다시 보내기',
+  '새 코드 보내기',
+  'kodu yeniden gonder',
+  'yeni kod gonder'
+]);
+
+const EXTRA_SIGNUP_ENTRY_PATTERN = buildKeywordPattern([
+  'registrarse',
+  'crear cuenta',
+  'sinscrire',
+  'creer un compte',
+  'registrieren',
+  'konto erstellen',
+  'criar conta',
+  'registrati',
+  'crea account',
+  'зарегистрироваться',
+  'создать аккаунт',
+  'アカウントを作成',
+  '登録',
+  'daftar',
+  'cipta akaun',
+  'buat akaun',
+  '계정 만들기',
+  '가입',
+  'kayit ol',
+  'hesap olustur'
+]);
+
+const EXTRA_LOGIN_PATTERN = buildKeywordPattern([
+  'iniciar sesion',
+  'connexion',
+  'anmelden',
+  'entrar',
+  'accedi',
+  'войти',
+  'ログイン',
+  'log masuk',
+  '로그인',
+  'giris yap'
+]);
+
 function isVisibleElement(el) {
   if (!el) return false;
   const style = window.getComputedStyle(el);
@@ -108,7 +243,7 @@ function getVerificationCodeTarget() {
 }
 
 function getActionText(el) {
-  return [
+  return normalizePatternText([
     el?.textContent,
     el?.value,
     el?.getAttribute?.('aria-label'),
@@ -116,8 +251,7 @@ function getActionText(el) {
   ]
     .filter(Boolean)
     .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  );
 }
 
 function isActionEnabled(el) {
@@ -135,18 +269,9 @@ function findOneTimeCodeLoginTrigger() {
     if (!isVisibleElement(el)) continue;
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
 
-    const text = [
-      el.textContent,
-      el.value,
-      el.getAttribute('aria-label'),
-      el.getAttribute('title'),
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const text = getActionText(el);
 
-    if (text && ONE_TIME_CODE_LOGIN_PATTERN.test(text)) {
+    if (text && (ONE_TIME_CODE_LOGIN_PATTERN.test(text) || EXTRA_ONE_TIME_CODE_LOGIN_PATTERN.test(text))) {
       return el;
     }
   }
@@ -164,7 +289,7 @@ function findResendVerificationCodeTrigger({ allowDisabled = false } = {}) {
     if (!allowDisabled && !isActionEnabled(el)) continue;
 
     const text = getActionText(el);
-    if (text && RESEND_VERIFICATION_CODE_PATTERN.test(text)) {
+    if (text && (RESEND_VERIFICATION_CODE_PATTERN.test(text) || EXTRA_RESEND_VERIFICATION_CODE_PATTERN.test(text))) {
       return el;
     }
   }
@@ -210,6 +335,36 @@ function scoreChatGptSignupCandidate(el) {
     return 90;
   }
   if (/log\s*in\s*or\s*sign\s*up|sign\s*up\s*or\s*log\s*in|登录或注册|注册或登录/i.test(text)) {
+    return 80;
+  }
+  if (/get\s*started|start\s*now|try\s*(?:chatgpt|it)?\s*first|开始使用|立即开始|先试用/i.test(text)) {
+    return 50;
+  }
+
+  return 0;
+}
+
+function scoreChatGptSignupCandidate(el) {
+  if (!isVisibleElement(el) || !isActionEnabled(el)) return 0;
+
+  const text = getActionText(el);
+  const href = getElementHref(el);
+  const combined = `${text} ${href}`.replace(/\s+/g, ' ').trim();
+  if (!combined) return 0;
+
+  const loginOnly = (/(\b|^)(log\s*in|sign\s*in|登录|登入)(\b|$)/i.test(text) || EXTRA_LOGIN_PATTERN.test(text))
+    && !(/sign\s*up|signup|register|注册/i.test(combined) || EXTRA_SIGNUP_ENTRY_PATTERN.test(combined));
+  if (loginOnly) return 0;
+
+  if (/\/auth\/signup|[?&]signup=(?:true|1)\b|\/signup(?:[/?#]|$)|register/i.test(href)) {
+    return 100;
+  }
+  if (/sign\s*up(?:\s*for\s*free)?|signup|register|create\s*(?:account|free account)|注册|免费注册|创建(?:账号|帐户|账户)/i.test(text)
+    || EXTRA_SIGNUP_ENTRY_PATTERN.test(text)) {
+    return 90;
+  }
+  if (/log\s*in\s*or\s*sign\s*up|sign\s*up\s*or\s*log\s*in|登录或注册|注册或登录/i.test(text)
+    || (EXTRA_LOGIN_PATTERN.test(text) && EXTRA_SIGNUP_ENTRY_PATTERN.test(text))) {
     return 80;
   }
   if (/get\s*started|start\s*now|try\s*(?:chatgpt|it)?\s*first|开始使用|立即开始|先试用/i.test(text)) {
@@ -376,10 +531,12 @@ function dispatchPointerClick(el) {
   };
 
   for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-    const EventCtor = type.startsWith('pointer') && typeof PointerEvent === 'function'
-      ? PointerEvent
-      : MouseEvent;
-    el.dispatchEvent(new EventCtor(type, eventInit));
+    const event = typeof createPointerLikeEventCompat === 'function'
+      ? createPointerLikeEventCompat(type, eventInit)
+      : (type.startsWith('pointer') && typeof PointerEvent === 'function'
+        ? new PointerEvent(type, eventInit)
+        : new MouseEvent(type, eventInit));
+    el.dispatchEvent(event);
   }
 }
 
@@ -408,25 +565,131 @@ async function requestDebuggerClick(el, label = '调试器兜底点击') {
     log(`${label}：按钮坐标被 ${obstruction.blockingElement || '未知弹窗/浮层'} 遮挡，已改用可识别坐标兜底。`, 'warn');
   }
 
-  const response = await chrome.runtime.sendMessage({
+  const response = await (typeof sendRuntimeMessage === 'function'
+    ? sendRuntimeMessage({
+      type: 'DEBUGGER_CLICK',
+      source: SCRIPT_SOURCE,
+      payload: {
+        label,
+        rect: getElementClickRect(el),
+      },
+    })
+    : chrome.runtime.sendMessage({
     type: 'DEBUGGER_CLICK',
     source: SCRIPT_SOURCE,
     payload: {
       label,
       rect: getElementClickRect(el),
     },
-  });
+    }));
 
   if (response?.error) {
     throw new Error(response.error);
   }
 }
 
+const CHATGPT_SIGNUP_EMAIL_INPUT_SELECTOR = [
+  'input[type="email"]',
+  'input[inputmode="email" i]',
+  'input[name="email"]',
+  'input[name="username"]',
+  'input[name*="email" i]',
+  'input[id*="email" i]',
+  'input[autocomplete="email"]',
+  'input[placeholder*="email" i]',
+  'input[placeholder*="e-mail" i]',
+  'input[placeholder*="邮箱"]',
+  'input[placeholder*="电子邮件"]',
+  'input[aria-label*="email" i]',
+  'input[aria-label*="邮箱"]',
+  'input[aria-label*="电子邮件"]',
+  'input[type="text"]',
+  'input:not([type])',
+].join(', ');
+
+function normalizeEmailCandidateText(value) {
+  return normalizePatternText(value);
+}
+
+function getInputLabelText(input) {
+  const parts = [];
+  const id = input?.id || '';
+  if (id) {
+    document.querySelectorAll('label').forEach((label) => {
+      if (label.htmlFor === id) parts.push(label.textContent);
+    });
+  }
+  const wrappingLabel = input?.closest?.('label');
+  if (wrappingLabel) parts.push(wrappingLabel.textContent);
+  return normalizeEmailCandidateText(parts.join(' '));
+}
+
+function getInputNearbyText(input) {
+  const form = input?.closest?.('form');
+  const dialog = input?.closest?.('[role="dialog"], dialog, [aria-modal="true"]');
+  const container = form || dialog || input?.parentElement?.parentElement || input?.parentElement;
+  return normalizeEmailCandidateText(container?.textContent || '');
+}
+
+function scoreSignupEmailInput(input) {
+  if (!input || !isVisibleElement(input) || input.disabled || input.readOnly) return -1;
+
+  const type = String(input.getAttribute('type') || input.type || 'text').toLowerCase();
+  if (/^(password|tel|phone|checkbox|radio|hidden|button|submit|reset|file|date|number)$/i.test(type)) return -1;
+
+  const name = String(input.getAttribute('name') || '').toLowerCase();
+  const id = String(input.getAttribute('id') || '').toLowerCase();
+  const autocomplete = String(input.getAttribute('autocomplete') || '').toLowerCase();
+  const inputMode = String(input.getAttribute('inputmode') || '').toLowerCase();
+  const placeholder = normalizeEmailCandidateText(input.getAttribute('placeholder') || '');
+  const ariaLabel = normalizeEmailCandidateText(input.getAttribute('aria-label') || '');
+  const labelText = getInputLabelText(input);
+  const nearbyText = getInputNearbyText(input);
+  const identityText = normalizeEmailCandidateText([
+    type,
+    name,
+    id,
+    autocomplete,
+    inputMode,
+    placeholder,
+    ariaLabel,
+    labelText,
+  ].join(' '));
+  const contextText = normalizeEmailCandidateText(`${identityText} ${nearbyText}`);
+
+  if (/\b(code|otp|passcode|verification)\b|验证码|代码/.test(identityText)) return -1;
+  if (/(phone|tel|mobile|手机号|手机|电话|name|first|last|birthday|age|搜索|search)/i.test(identityText)
+    && !/(e-?mail|邮箱|电子邮件|username)/i.test(identityText)) {
+    return -1;
+  }
+
+  let score = 0;
+  if (type === 'email') score += 60;
+  if (inputMode === 'email') score += 35;
+  if (autocomplete === 'email') score += 40;
+  if (/^(email|username)$/.test(name)) score += 38;
+  if (/(email|username)/.test(name)) score += 28;
+  if (/email/.test(id)) score += 25;
+  if (/(e-?mail|email address|邮箱|电子邮件)/i.test(placeholder)) score += 45;
+  if (/(e-?mail|email address|邮箱|电子邮件)/i.test(ariaLabel)) score += 35;
+  if (/(e-?mail|email address|邮箱|电子邮件)/i.test(labelText)) score += 35;
+  if (/log\s*in\s*or\s*sign\s*up|sign\s*up|create\s*account|注册|登录或注册|注册或登录/i.test(nearbyText)) score += 18;
+  if (/continue|继续|下一步/.test(nearbyText)) score += 8;
+
+  return score;
+}
+
+function findBestSignupEmailInput(selector = CHATGPT_SIGNUP_EMAIL_INPUT_SELECTOR, root = document) {
+  const candidates = Array.from(root.querySelectorAll(selector))
+    .map((input, index) => ({ input, score: scoreSignupEmailInput(input), index }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+
+  return candidates[0]?.input || null;
+}
+
 function findChatGptSignupEmailInput() {
-  const input = document.querySelector(
-    'input[type="email"], input[name="email"], input[autocomplete="email"], input[placeholder*="Email" i], input[placeholder*="邮箱" i]'
-  );
-  return input && isVisibleElement(input) ? input : null;
+  return findBestSignupEmailInput(CHATGPT_SIGNUP_EMAIL_INPUT_SELECTOR);
 }
 
 async function waitForChatGptSignupDialog(timeout = 8000) {
@@ -523,12 +786,19 @@ async function step2_clickRegister() {
 
   let registerBtn = null;
   if (isChatGptPage()) {
+    const existingEmailInput = findChatGptSignupEmailInput();
+    if (existingEmailInput) {
+      log('步骤 2：ChatGPT 注册弹窗已打开，并已看到邮箱输入框。');
+      await reportComplete(2, { signupDialogReady: true, url: location.href });
+      return { signupDialogReady: true, url: location.href };
+    }
+
     registerBtn = await waitForChatGptSignupTrigger();
   } else {
     try {
       registerBtn = await waitForElementByText(
         'a, button, [role="button"], [role="link"]',
-        /sign\s*up|register|create\s*account|注册/i,
+        /sign\s*up|register|create\s*account|注册|crear\s+cuenta|sinscrire|creer\s+un\s+compte|registrieren|konto\s+erstellen|criar\s+conta|crea\s+account|зарегистрироваться|создать\s+аккаунт|アカウントを作成|계정\s*만들기|가입|daftar|cipta\s+akaun|buat\s+akaun/i,
         10000
       );
     } catch {
@@ -555,7 +825,7 @@ async function step2_clickRegister() {
 }
 
 // ============================================================
-// Step 3: Fill Email & Password
+// Step 2: Submit signup email
 // ============================================================
 
 const SIGNUP_EMAIL_INPUT_SELECTOR = [
@@ -580,6 +850,106 @@ const SIGNUP_ACTION_SELECTOR = [
 
 const SIGNUP_CONTINUE_PATTERN = /continue|next|submit|sign\s*up|create(?:\s*(?:account|free\s*account))?|register|finish|done|agree|confirm|verify|authorize|继续|下一步|提交|注册|创建|完成|同意|确认|确定|验证|授权/i;
 const SOCIAL_AUTH_ACTION_PATTERN = /google|apple|phone|microsoft|github|sso|手机号|手机|电话/i;
+const EXTRA_SIGNUP_CONTINUE_PATTERN = buildKeywordPattern([
+  'continuar',
+  'siguiente',
+  'registrarse',
+  'crear cuenta',
+  'crear',
+  'finalizar',
+  'aceptar',
+  'confirmar',
+  'verificar',
+  'autorizar',
+  'continuer',
+  'suivant',
+  'sinscrire',
+  'creer',
+  'terminer',
+  'accepter',
+  'confirmer',
+  'verifier',
+  'autoriser',
+  'weiter',
+  'fortfahren',
+  'registrieren',
+  'erstellen',
+  'fertig',
+  'zustimmen',
+  'bestatigen',
+  'verifizieren',
+  'autorisieren',
+  'prosseguir',
+  'seguinte',
+  'criar conta',
+  'criar',
+  'finalizar',
+  'aceitar',
+  'confirmar',
+  'verificar',
+  'autorizar',
+  'avanti',
+  'continua',
+  'registrati',
+  'crea',
+  'fine',
+  'accetta',
+  'conferma',
+  'verifica',
+  'autorizza',
+  'продолжить',
+  'далее',
+  'отправить',
+  'зарегистрироваться',
+  'создать',
+  'завершить',
+  'согласен',
+  'подтвердить',
+  'проверить',
+  'разрешить',
+  'авторизовать',
+  '次へ',
+  '続行',
+  '送信',
+  '登録',
+  '作成',
+  '完了',
+  '同意',
+  '確認',
+  '検証',
+  '許可',
+  '承認',
+  'teruskan',
+  'seterusnya',
+  'hantar',
+  'daftar',
+  'cipta akaun',
+  'buat akaun',
+  'selesai',
+  'setuju',
+  'sahkan',
+  'benarkan',
+  '계속',
+  '다음',
+  '제출',
+  '가입',
+  '등록',
+  '생성',
+  '완료',
+  '동의',
+  '확인',
+  '인증',
+  '허용',
+  'devam',
+  'ileri',
+  'gonder',
+  'kayit ol',
+  'olustur',
+  'bitir',
+  'kabul et',
+  'onayla',
+  'dogrula'
+]);
 
 function getVisibleElements(selector, root = document) {
   return Array.from(root.querySelectorAll(selector)).filter(isVisibleElement);
@@ -609,11 +979,26 @@ async function waitForVisibleElement(selector, timeout = 10000, label = selector
 }
 
 function getVisibleSignupEmailInput() {
-  return getFirstVisibleElement(SIGNUP_EMAIL_INPUT_SELECTOR);
+  return findBestSignupEmailInput(SIGNUP_EMAIL_INPUT_SELECTOR);
 }
 
 async function waitForSignupEmailInput(timeout = 12000) {
-  return waitForVisibleElement(SIGNUP_EMAIL_INPUT_SELECTOR, timeout, '邮箱输入框');
+  const start = Date.now();
+  let logged = false;
+
+  while (Date.now() - start < timeout) {
+    throwIfStopped();
+    const input = getVisibleSignupEmailInput();
+    if (input) return input;
+
+    if (!logged) {
+      log('正在等待可识别的邮箱输入框...');
+      logged = true;
+    }
+    await sleep(200);
+  }
+
+  throw new Error('未找到可识别的邮箱输入框。URL: ' + location.href);
 }
 
 function findSignupSubmitAction(pattern = SIGNUP_CONTINUE_PATTERN, options = {}) {
@@ -637,8 +1022,8 @@ function findSignupSubmitAction(pattern = SIGNUP_CONTINUE_PATTERN, options = {})
     let score = 0;
 
     if (!likelyAction) return { el, score, index };
-    if (pattern.test(text)) score += 40;
-    if (ddActionName && pattern.test(ddActionName)) score += 30;
+    if (matchesSignupContinuePattern(text, pattern)) score += 40;
+    if (ddActionName && matchesSignupContinuePattern(ddActionName, pattern)) score += 30;
     if (type === 'submit') score += 20;
     if (el.tagName === 'BUTTON') score += 5;
 
@@ -729,26 +1114,364 @@ async function waitForPasswordOrEnabledAction(action, timeout = 25000, label = '
     }
 
     if (!logged) {
-      log(`步骤 3：正在等待${label}可点击或密码页出现...`);
+      log(`步骤 2：正在等待${label}可点击或验证码页出现...`);
       logged = true;
     }
     await sleep(200);
   }
 
-  throw new Error(`${label}长时间不可点击，且密码页未出现。URL: ${location.href}`);
+  throw new Error(`${label}长时间不可点击，且未进入验证码页。URL: ${location.href}`);
+}
+
+async function waitForSignupPasswordSubmitOutcome(timeout = 8000) {
+  const start = Date.now();
+
+  while (Date.now() - start < timeout) {
+    throwIfStopped();
+    const snapshot = inspectSignupVerificationState();
+    if (snapshot.state === 'verification' || snapshot.state === 'step5' || snapshot.state === 'error' || snapshot.state === 'email_exists') {
+      return snapshot;
+    }
+    await sleep(250);
+  }
+
+  return inspectSignupVerificationState();
+}
+
+async function fillSignupPasswordInputRobustly(passwordInput, password) {
+  const expectedPassword = String(password || '');
+  if (!passwordInput) {
+    return false;
+  }
+
+  passwordInput.scrollIntoView?.({ block: 'center', inline: 'center' });
+  passwordInput.focus?.();
+  await humanPause(250, 650);
+  fillInput(passwordInput, expectedPassword);
+  await sleep(250);
+
+  if ((passwordInput.value || '') === expectedPassword) {
+    passwordInput.dispatchEvent(new Event('blur', { bubbles: true }));
+    await sleep(120);
+    return true;
+  }
+
+  const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    'value'
+  )?.set;
+  if (typeof nativeInputValueSetter !== 'function') {
+    return (passwordInput.value || '') === expectedPassword;
+  }
+
+  nativeInputValueSetter.call(passwordInput, '');
+  passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await sleep(60);
+
+  for (const char of expectedPassword) {
+    try {
+      passwordInput.dispatchEvent(
+        typeof createKeyboardEventCompat === 'function'
+          ? createKeyboardEventCompat('keydown', { bubbles: true, key: char })
+          : new KeyboardEvent('keydown', { bubbles: true, key: char })
+      );
+    } catch {}
+    try {
+      passwordInput.dispatchEvent(
+        typeof createInputEventCompat === 'function'
+          ? createInputEventCompat('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            data: char,
+            inputType: 'insertText',
+          })
+          : new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            data: char,
+            inputType: 'insertText',
+          })
+      );
+    } catch {}
+
+    nativeInputValueSetter.call(passwordInput, `${passwordInput.value || ''}${char}`);
+
+    try {
+      passwordInput.dispatchEvent(
+        typeof createInputEventCompat === 'function'
+          ? createInputEventCompat('input', {
+            bubbles: true,
+            data: char,
+            inputType: 'insertText',
+          })
+          : new InputEvent('input', {
+            bubbles: true,
+            data: char,
+            inputType: 'insertText',
+          })
+      );
+    } catch {
+      passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    try {
+      passwordInput.dispatchEvent(
+        typeof createKeyboardEventCompat === 'function'
+          ? createKeyboardEventCompat('keyup', { bubbles: true, key: char })
+          : new KeyboardEvent('keyup', { bubbles: true, key: char })
+      );
+    } catch {}
+    await sleep(35);
+  }
+
+  passwordInput.dispatchEvent(new Event('change', { bubbles: true }));
+  passwordInput.dispatchEvent(new Event('blur', { bubbles: true }));
+  await sleep(180);
+  return (passwordInput.value || '') === expectedPassword;
+}
+
+async function tryAutoHandleSignupPasswordAfterEmailSubmit(password, options = {}) {
+  const {
+    initialSnapshot = null,
+    detectionTimeout = 12000,
+    strict = false,
+  } = options;
+
+  let snapshot = initialSnapshot;
+  if (!snapshot) {
+    snapshot = await waitForSignupVerificationTransition(detectionTimeout);
+  }
+
+  if (snapshot.state === 'step5') {
+    return { alreadyVerified: true };
+  }
+
+  if (snapshot.state === 'verification') {
+    return {};
+  }
+
+  if (snapshot.state === 'unknown') {
+    if (strict) {
+      log('步骤 2：提交邮箱后页面仍在切换，暂不立即判失败，后续步骤会继续自动恢复。', 'warn');
+      return { transitionPending: true };
+    }
+    if (strict) {
+      throw new Error(`步骤 2：提交邮箱后长时间未进入密码页或验证码页。URL: ${location.href}`);
+    }
+    return { transitionPending: true };
+  }
+
+  if (snapshot.state === 'email_exists') {
+    throw new Error('当前邮箱已存在，需要重新开始新一轮。');
+  }
+
+  if (snapshot.state !== 'password') {
+    return {};
+  }
+
+  let passwordInput = snapshot.passwordInput || getSignupPasswordInput();
+  if (!passwordInput && hasSignupPasswordPageSignals()) {
+    passwordInput = await waitForSignupPasswordInput(5000).catch(() => null);
+  }
+  const result = { reachedPasswordPage: true };
+  if (!passwordInput) {
+    if (strict) {
+      log('步骤 2：已识别为密码页，但密码框还不稳定，后续步骤会继续自动恢复。', 'warn');
+      return {
+        ...result,
+        passwordInputMissing: true,
+      };
+    }
+    if (strict) {
+      throw new Error(`步骤 2：已识别为密码页，但未找到可填写的密码输入框。URL: ${location.href}`);
+    }
+    return {
+      ...result,
+      passwordInputMissing: true,
+    };
+  }
+
+  if (!password) {
+    if (strict) {
+      throw new Error(`步骤 2：当前已进入密码页，但没有可用密码。URL: ${location.href}`);
+    }
+    log('步骤 2：邮箱提交后进入密码页，但当前没有可用密码，后续步骤会继续尝试恢复。', 'warn');
+    return result;
+  }
+
+  if ((passwordInput.value || '') !== password) {
+    log('步骤 2：邮箱提交后进入密码页，正在自动填写密码...', 'info');
+    const filled = await fillSignupPasswordInputRobustly(passwordInput, password);
+    if (!filled && strict) {
+      log('步骤 2：密码输入后校验未通过，先交给后续恢复流程继续处理。', 'warn');
+      return {
+        ...result,
+        passwordFillNeedsRecovery: true,
+      };
+    }
+    if (!filled && strict) {
+      throw new Error(`步骤 2：密码框填写后值校验失败。URL: ${location.href}`);
+    }
+    if (!filled) {
+      return {
+        ...result,
+        passwordFillNeedsRecovery: true,
+      };
+    }
+  }
+
+  let submitButton = snapshot.submitButton || getSignupPasswordSubmitButton({ allowDisabled: true });
+  if (submitButton && !isActionEnabled(submitButton)) {
+    try {
+      submitButton = await waitForSignupActionEnabled(submitButton, 5000, '密码 Continue 按钮');
+    } catch {
+      submitButton = getSignupPasswordSubmitButton({ allowDisabled: false });
+    }
+  }
+
+  if (!submitButton || !isActionEnabled(submitButton)) {
+    if (strict) {
+      log('步骤 2：密码页已出现，但继续按钮暂不可用，后续步骤会继续自动恢复。', 'warn');
+      return result;
+    }
+    if (strict) {
+      throw new Error(`步骤 2：密码页已出现，但未找到可点击的继续按钮。URL: ${location.href}`);
+    }
+    log('步骤 2：密码页已出现，但“继续”按钮暂不可用，后续步骤会继续自动恢复。', 'warn');
+    return result;
+  }
+
+  log('步骤 2：正在自动提交密码并继续进入验证码页...', 'info');
+  await humanPause(300, 800);
+  const signupVerificationRequestedAt = Date.now();
+  await clickSignupAction(submitButton, '密码 Continue 按钮');
+
+  const outcome = await waitForSignupPasswordSubmitOutcome(8000);
+  if (outcome.state === 'verification') {
+    log('步骤 2：密码已自动提交，已进入注册验证码页。', 'ok');
+    return {
+      ...result,
+      passwordAutoSubmitted: true,
+      signupVerificationRequestedAt,
+    };
+  }
+
+  if (outcome.state === 'step5') {
+    log('步骤 2：密码已自动提交，页面已进入下一阶段。', 'ok');
+    return {
+      ...result,
+      passwordAutoSubmitted: true,
+      signupVerificationRequestedAt,
+      alreadyVerified: true,
+    };
+  }
+
+  if (outcome.state === 'email_exists') {
+    throw new Error('当前邮箱已存在，需要重新开始新一轮。');
+  }
+
+  if (outcome.state === 'error') {
+    if (strict) {
+      log('步骤 2：密码提交后进入异常页，先交给后续恢复流程继续处理。', 'warn');
+      return {
+        ...result,
+        passwordAutoSubmitted: true,
+        signupVerificationRequestedAt,
+        passwordSubmitNeedsRecovery: true,
+      };
+    }
+    if (strict) {
+      throw new Error(`步骤 2：密码提交后进入异常页，未能完成邮箱/密码提交。URL: ${location.href}`);
+    }
+    log('步骤 2：密码提交后进入异常页，后续步骤会继续自动恢复。', 'warn');
+    return {
+      ...result,
+      passwordAutoSubmitted: true,
+      signupVerificationRequestedAt,
+      passwordSubmitNeedsRecovery: true,
+    };
+  }
+
+  if (outcome.state === 'password') {
+    if (strict) {
+      log('步骤 2：密码提交后仍停留在密码页，后续步骤会继续自动恢复。', 'warn');
+      return {
+        ...result,
+        passwordAutoSubmitted: true,
+        signupVerificationRequestedAt,
+        passwordSubmitNeedsRecovery: true,
+      };
+    }
+    if (strict) {
+      throw new Error(`步骤 2：密码已填写，但提交后页面仍停留在密码页。URL: ${location.href}`);
+    }
+    return {
+      ...result,
+      passwordAutoSubmitted: true,
+      signupVerificationRequestedAt,
+      passwordSubmitNeedsRecovery: true,
+    };
+  }
+
+  if (outcome.state === 'unknown') {
+    if (strict) {
+      log('步骤 2：密码提交后页面仍在切换，先不判失败，后续步骤会继续自动恢复。', 'warn');
+      return {
+        ...result,
+        passwordAutoSubmitted: true,
+        signupVerificationRequestedAt,
+        passwordSubmitNeedsRecovery: true,
+      };
+    }
+    if (strict) {
+      throw new Error(`步骤 2：密码提交后长时间未进入验证码页。URL: ${location.href}`);
+    }
+    return {
+      ...result,
+      passwordAutoSubmitted: true,
+      signupVerificationRequestedAt,
+      passwordSubmitNeedsRecovery: true,
+    };
+  }
+
+  log('步骤 2：密码提交后页面仍在切换中，后续步骤会继续自动恢复。', 'warn');
+  return {
+    ...result,
+    passwordAutoSubmitted: true,
+    signupVerificationRequestedAt,
+    passwordSubmitNeedsRecovery: true,
+  };
 }
 
 async function fillAndSubmitSignupEmail(emailInput, email, options = {}) {
-  const { waitForPassword = true } = options;
+  const {
+    waitForPassword = true,
+    reportBeforeSubmit = null,
+    password = '',
+    autoHandlePassword = false,
+    strictPasswordHandling = false,
+  } = options;
   const form = emailInput.closest('form') || document;
   const currentValue = (emailInput.value || '').trim();
+  const expectedEmail = String(email || '').trim();
+  const sameEmail = (value) => String(value || '').trim().toLowerCase() === expectedEmail.toLowerCase();
 
   await humanPause(350, 900);
-  if (currentValue !== email) {
-    fillInput(emailInput, email);
+  emailInput.scrollIntoView?.({ block: 'center', inline: 'center' });
+  emailInput.focus?.();
+  if (!sameEmail(currentValue)) {
+    fillInput(emailInput, expectedEmail);
     await sleep(250);
   } else {
-    log('步骤 3：邮箱已在输入框中，准备提交...');
+    log('步骤 2：邮箱已在输入框中，准备提交...');
+  }
+
+  if (!sameEmail(emailInput.value)) {
+    fillInput(emailInput, expectedEmail);
+    await sleep(250);
+  }
+
+  if (!sameEmail(emailInput.value)) {
+    throw new Error(`邮箱输入框值校验失败。期望 ${expectedEmail}，实际 ${(emailInput.value || '空')}。URL: ${location.href}`);
   }
 
   const submitBtn = findSignupSubmitAction(SIGNUP_CONTINUE_PATTERN, {
@@ -761,80 +1484,158 @@ async function fillAndSubmitSignupEmail(emailInput, email, options = {}) {
   }
 
   const ready = await waitForPasswordOrEnabledAction(submitBtn, 20000, '邮箱 Continue 按钮');
-  if (ready.passwordInput) return ready.passwordInput;
+  if (ready.passwordInput) {
+    const result = autoHandlePassword
+      ? await tryAutoHandleSignupPasswordAfterEmailSubmit(password, {
+        initialSnapshot: {
+          state: 'password',
+          passwordInput: ready.passwordInput,
+          submitButton: getSignupPasswordSubmitButton({ allowDisabled: true }),
+        },
+        strict: strictPasswordHandling,
+      })
+      : { reachedPasswordPage: true };
+    if (!waitForPassword && reportBeforeSubmit?.step) {
+      await reportComplete(reportBeforeSubmit.step, {
+        ...(reportBeforeSubmit.payload || {}),
+        ...result,
+      });
+    }
+    return waitForPassword ? ready.passwordInput : result;
+  }
+
+  if (!sameEmail(emailInput.value)) {
+    throw new Error(`点击继续前邮箱值发生变化。期望 ${expectedEmail}，实际 ${(emailInput.value || '空')}。URL: ${location.href}`);
+  }
 
   await clickSignupAction(ready.action || submitBtn, '邮箱 Continue 按钮');
-  log('步骤 3：邮箱已提交');
+  log('步骤 2：邮箱已提交');
 
   if (!waitForPassword) {
-    return null;
+    const postSubmitResult = autoHandlePassword
+      ? await tryAutoHandleSignupPasswordAfterEmailSubmit(password, {
+        strict: strictPasswordHandling,
+      })
+      : {};
+    if (reportBeforeSubmit?.step) {
+      await reportComplete(reportBeforeSubmit.step, {
+        ...(reportBeforeSubmit.payload || {}),
+        ...postSubmitResult,
+      });
+    }
+    return postSubmitResult;
+  }
+
+  if (reportBeforeSubmit?.step) {
+    await reportComplete(reportBeforeSubmit.step, reportBeforeSubmit.payload || {});
   }
 
   return waitForSignupPasswordInput(30000);
 }
 
 async function submitChatGptSignupEmail(payload) {
-  const { email } = payload;
+  const { email, password } = payload;
   if (!email) throw new Error('未提供邮箱地址，请先在侧边栏粘贴邮箱。');
 
-  log(`步骤 3：正在 ChatGPT 弹窗填写邮箱：${email}`);
+  log(`步骤 2：正在 ChatGPT 弹窗填写邮箱，并准备接续密码：${email}`);
   const emailInput = getVisibleSignupEmailInput() || await waitForSignupEmailInput(15000);
-  await fillAndSubmitSignupEmail(emailInput, email, { waitForPassword: false });
+  const initialSignupVerificationRequestedAt = Date.now();
+  const submitResult = await fillAndSubmitSignupEmail(emailInput, email, {
+    waitForPassword: false,
+    password,
+    autoHandlePassword: true,
+    strictPasswordHandling: true,
+    reportBeforeSubmit: {
+      step: 3,
+      payload: { email, signupVerificationRequestedAt: initialSignupVerificationRequestedAt, emailOnly: true, source: 'chatgpt-page' },
+    },
+  });
+  const signupVerificationRequestedAt = submitResult?.signupVerificationRequestedAt || initialSignupVerificationRequestedAt;
 
   return {
+    ...(submitResult || {}),
     emailSubmitted: true,
+    signupVerificationRequestedAt,
     source: 'chatgpt-page',
     url: location.href,
   };
 }
 
 async function step3_fillEmailPassword(payload) {
-  const { email } = payload;
+  const { email, password } = payload;
   if (!email) throw new Error('未提供邮箱地址，请先在侧边栏粘贴邮箱。');
+
+  const signupSnapshot = inspectSignupVerificationState();
+  if (signupSnapshot.state === 'password') {
+    log('步骤 2：当前页面已进入密码页，正在直接接续密码提交流程...', 'info');
+    const passwordResult = await tryAutoHandleSignupPasswordAfterEmailSubmit(password, {
+      initialSnapshot: signupSnapshot,
+      strict: true,
+    });
+    await reportComplete(3, {
+      email,
+      emailOnly: true,
+      ...(passwordResult || {}),
+    });
+    return {
+      ...(passwordResult || {}),
+      emailSubmitted: true,
+      emailOnly: true,
+    };
+  }
+
+  if (isVerificationPageStillVisible()) {
+    const signupVerificationRequestedAt = Date.now();
+    log('步骤 2：当前已在注册验证码页，直接进入获取验证码。', 'ok');
+    await reportComplete(3, {
+      email,
+      signupVerificationRequestedAt,
+      alreadyOnVerificationPage: true,
+      emailOnly: true,
+    });
+    return { alreadyOnVerificationPage: true, signupVerificationRequestedAt };
+  }
+
+  if (isStep5Ready()) {
+    log('步骤 2：页面已越过邮箱提交阶段，本步骤按已完成处理。', 'ok');
+    await reportComplete(3, { email, alreadyVerified: true, emailOnly: true });
+    return { alreadyVerified: true };
+  }
 
   if (isChatGptPage() || payload.phase === 'email') {
     return submitChatGptSignupEmail(payload);
   }
 
-  if (!payload.password) throw new Error('未提供密码，步骤 3 需要可用密码。');
-
-  log(`步骤 3：正在填写邮箱/密码：${email}`);
-  let passwordInput = getSignupPasswordInput();
-  if (!passwordInput) {
-    const emailInput = getVisibleSignupEmailInput() || await waitForSignupEmailInput(12000).catch(() => null);
-    if (emailInput) {
-      log('步骤 3：认证页仍在邮箱阶段，先提交邮箱...');
-      passwordInput = await fillAndSubmitSignupEmail(emailInput, email, { waitForPassword: true });
-    } else {
-      passwordInput = await waitForSignupPasswordInput(12000);
+  log(`步骤 2：正在填写注册邮箱，并准备接续密码：${email}`);
+  const emailInput = getVisibleSignupEmailInput() || await waitForSignupEmailInput(15000).catch(() => null);
+  if (!emailInput) {
+    if (isVerificationPageStillVisible()) {
+      const alreadyRequestedAt = Date.now();
+      await reportComplete(3, {
+        email,
+        signupVerificationRequestedAt: alreadyRequestedAt,
+        alreadyOnVerificationPage: true,
+        emailOnly: true,
+      });
+      return { alreadyOnVerificationPage: true, signupVerificationRequestedAt: alreadyRequestedAt };
     }
+    throw new Error('未找到可填写的邮箱输入框。URL: ' + location.href);
   }
 
-  await humanPause(600, 1500);
-  if ((passwordInput.value || '') !== payload.password) {
-    fillInput(passwordInput, payload.password);
-    log('步骤 3：密码已填写');
-  } else {
-    log('步骤 3：密码已在输入框中，准备提交...');
-  }
+  const initialSignupVerificationRequestedAt = Date.now();
+  const submitResult = await fillAndSubmitSignupEmail(emailInput, email, {
+    waitForPassword: false,
+    password,
+    autoHandlePassword: true,
+    strictPasswordHandling: true,
+    reportBeforeSubmit: {
+      step: 3,
+      payload: { email, signupVerificationRequestedAt: initialSignupVerificationRequestedAt, emailOnly: true },
+    },
+  });
+  const signupVerificationRequestedAt = submitResult?.signupVerificationRequestedAt || initialSignupVerificationRequestedAt;
 
-  const submitBtn = getSignupPasswordSubmitButton({ allowDisabled: true })
-    || findSignupSubmitAction(/continue|sign\s*up|submit|注册|创建|create/i, { allowDisabled: true });
-  if (!submitBtn) {
-    throw new Error('未找到密码 Continue 按钮。URL: ' + location.href);
-  }
-
-  await waitForSignupActionEnabled(submitBtn, 20000, '密码 Continue 按钮');
-
-  // Report complete BEFORE submit, because submit causes page navigation
-  // which kills the content script connection
-  const signupVerificationRequestedAt = Date.now();
-  await reportComplete(3, { email, signupVerificationRequestedAt });
-
-  // Submit the form (page will navigate away after this)
-  await humanPause(400, 1000);
-  await clickSignupAction(submitBtn, '密码 Continue 按钮');
-  log('步骤 3：表单已提交');
+  return { ...(submitResult || {}), emailSubmitted: true, signupVerificationRequestedAt, emailOnly: true };
 }
 
 // ============================================================
@@ -853,8 +1654,318 @@ const STEP5_CONSENT_AGREE_ALL_PATTERN = /i\s+agree\s+to\s+all|all\s+of\s+the\s+f
 const STEP5_CONSENT_REQUIRED_PATTERN = /i\s+agree\s+to\s+all|all\s+of\s+the\s+following|collection\s+and\s+use\s+of\s+personal\s+information|third[-\s]*party\s+provision\s+of\s+personal\s+information|overseas\s+transfer\s+of\s+personal\s+information|personal\s+information\s*\(\s*mandatory\s*\)|mandatory|required|我同意.*(?:所有|全部)|同意以下所有|以下所有各项|收集和使用个人信息|向第三方提供个人信息|向海外传输个人信息|个人信息\s*（?\s*强制\s*）?|强制|必需|必填|必须/i;
 const STEP5_CONSENT_OPTIONAL_PATTERN = /optional|marketing|newsletter|promotion|promotional|advertising|可选|营销|推广|促销|广告|订阅/i;
 const STEP5_CONSENT_ERROR_PATTERN = /please\s+accept\s+to\s+continue|please\s+accept|must\s+accept|accept\s+.*continue|agree\s+.*continue|required\s+.*accept|required\s+.*agree|请接受以继续|请先接受|请同意|必须(?:接受|同意)|需要(?:接受|同意)|请勾选/i;
+const STEP5_ONBOARDING_PAGE_PATTERN = /是什么促使你使用\s*chatgpt|what\s+brings\s+you\s+to\s+chatgpt|how\s+will\s+you\s+use\s+chatgpt|which\s+best\s+describes\s+you|学校|工作|个人任务|乐趣和娱乐|其他|for\s+school|for\s+work|personal\s+tasks?|fun\s*(?:and|&)?\s*entertainment|other/i;
+const STEP5_ONBOARDING_SKIP_PATTERN = /跳过|暂时跳过|先跳过|以后再说|skip|skip\s+for\s+now|not\s+now|maybe\s+later/i;
+const STEP5_ONBOARDING_OPTION_PATTERN = /学校|工作|个人任务|乐趣和娱乐|其他|school|work|personal\s+tasks?|fun\s*(?:and|&)?\s*entertainment|other/i;
+const EXTRA_CONTINUE_ACTION_PATTERN = buildKeywordPattern([
+  'continuar',
+  'siguiente',
+  'aceptar',
+  'permitir',
+  'autorizar',
+  'confirmar',
+  'continuer',
+  'suivant',
+  'accepter',
+  'autoriser',
+  'confirmer',
+  'weiter',
+  'fortfahren',
+  'zustimmen',
+  'erlauben',
+  'autorisieren',
+  'bestatigen',
+  'prosseguir',
+  'seguinte',
+  'aceitar',
+  'permitir',
+  'autorizar',
+  'confirmar',
+  'avanti',
+  'continua',
+  'accetta',
+  'consenti',
+  'autorizza',
+  'conferma',
+  'продолжить',
+  'далее',
+  'разрешить',
+  'авторизовать',
+  'подтвердить',
+  '次へ',
+  '続行',
+  '同意',
+  '許可',
+  '承認',
+  '確認',
+  'teruskan',
+  'seterusnya',
+  'setuju',
+  'benarkan',
+  'izinkan',
+  'sahkan',
+  '계속',
+  '다음',
+  '동의',
+  '허용',
+  '확인',
+  'devam',
+  'ileri',
+  'izin ver',
+  'onayla'
+]);
+const EXTRA_STEP5_CONSENT_PAGE_PATTERN = buildKeywordPattern([
+  'accept all',
+  'agree to all',
+  'personal information mandatory',
+  'please accept to continue',
+  'aceptar todo',
+  'acepta para continuar',
+  'informacion personal obligatoria',
+  'tout accepter',
+  'accepter pour continuer',
+  'informations personnelles obligatoires',
+  'alle akzeptieren',
+  'bitte akzeptieren',
+  'personenbezogene daten erforderlich',
+  'aceitar tudo',
+  'aceite para continuar',
+  'informacoes pessoais obrigatorias',
+  'accetta tutto',
+  'accetta per continuare',
+  'informazioni personali obbligatorie',
+  'принять все',
+  'примите чтобы продолжить',
+  'персональные данные обязательно',
+  'すべてに同意',
+  '同意して続行',
+  '個人情報 必須',
+  'terima semua',
+  'setuju kepada semua',
+  'maklumat peribadi wajib',
+  'sila terima untuk meneruskan',
+  '모두 동의',
+  '동의 후 계속',
+  '개인정보 필수'
+]);
+const EXTRA_STEP5_CONSENT_AGREE_ALL_PATTERN = buildKeywordPattern([
+  'accept all',
+  'agree to all',
+  'aceptar todo',
+  'tout accepter',
+  'alle akzeptieren',
+  'aceitar tudo',
+  'accetta tutto',
+  'принять все',
+  'すべてに同意',
+  'terima semua',
+  'setuju kepada semua',
+  '모두 동의'
+]);
+const EXTRA_STEP5_CONSENT_REQUIRED_PATTERN = buildKeywordPattern([
+  'mandatory',
+  'required',
+  'obligatory',
+  'obligatorio',
+  'obligatoire',
+  'erforderlich',
+  'obrigatorio',
+  'obbligatorio',
+  'обязательно',
+  '必須',
+  'wajib',
+  '필수'
+]);
+const EXTRA_STEP5_CONSENT_OPTIONAL_PATTERN = buildKeywordPattern([
+  'optional',
+  'marketing',
+  'newsletter',
+  'promotion',
+  'advertising',
+  'opcional',
+  'facultatif',
+  'optional',
+  'opcional',
+  'facoltativo',
+  'необязательно',
+  '任意',
+  'pilihan',
+  '선택'
+]);
+const EXTRA_STEP5_CONSENT_ERROR_PATTERN = buildKeywordPattern([
+  'please accept to continue',
+  'must accept',
+  'acepta para continuar',
+  'debes aceptar',
+  'acceptez pour continuer',
+  'vous devez accepter',
+  'bitte akzeptieren',
+  'mussen akzeptieren',
+  'aceite para continuar',
+  'deve aceitar',
+  'accetta per continuare',
+  'devi accettare',
+  'примите чтобы продолжить',
+  'необходимо принять',
+  '同意して続行',
+  '同意が必要',
+  'sila terima untuk meneruskan',
+  'anda mesti terima',
+  '동의 후 계속',
+  '동의가 필요'
+]);
+const EXTRA_STEP5_ONBOARDING_PAGE_PATTERN = buildKeywordPattern([
+  'what brings you to chatgpt',
+  'how will you use chatgpt',
+  'which best describes you',
+  'para la escuela',
+  'para el trabajo',
+  'tareas personales',
+  'diversion y entretenimiento',
+  'pour les etudes',
+  'pour le travail',
+  'taches personnelles',
+  'divertissement',
+  'fur die schule',
+  'fur die arbeit',
+  'personliche aufgaben',
+  'unterhaltung',
+  'para a escola',
+  'para o trabalho',
+  'tarefas pessoais',
+  'diversao e entretenimento',
+  'per la scuola',
+  'per il lavoro',
+  'attivita personali',
+  'divertimento',
+  'для учебы',
+  'для работы',
+  'личные задачи',
+  'развлечения',
+  '学習',
+  '仕事',
+  '個人的な作業',
+  '娯楽',
+  'untuk sekolah',
+  'untuk kerja',
+  'tugasan peribadi',
+  'hiburan',
+  '학교',
+  '업무',
+  '개인 작업',
+  '재미와 엔터테인먼트'
+]);
+const EXTRA_STEP5_ONBOARDING_SKIP_PATTERN = buildKeywordPattern([
+  'omitir',
+  'saltar',
+  'ahora no',
+  'ignorer',
+  'pas maintenant',
+  'uberspringen',
+  'jetzt nicht',
+  'pular',
+  'agora nao',
+  'salta',
+  'non ora',
+  'пропустить',
+  'не сейчас',
+  'スキップ',
+  '今はしない',
+  'langkau',
+  'langkau buat masa ini',
+  'bukan sekarang',
+  '건너뛰기',
+  '지금은 아니요'
+]);
+const EXTRA_STEP5_ONBOARDING_OPTION_PATTERN = buildKeywordPattern([
+  'escuela',
+  'trabajo',
+  'tareas personales',
+  'entretenimiento',
+  'otro',
+  'etudes',
+  'travail',
+  'taches personnelles',
+  'divertissement',
+  'autre',
+  'schule',
+  'arbeit',
+  'personliche aufgaben',
+  'unterhaltung',
+  'andere',
+  'escola',
+  'trabalho',
+  'tarefas pessoais',
+  'entretenimento',
+  'outro',
+  'scuola',
+  'lavoro',
+  'attivita personali',
+  'divertimento',
+  'altro',
+  'учебы',
+  'работы',
+  'личные задачи',
+  'развлечения',
+  'другое',
+  '学校',
+  '仕事',
+  '個人的な作業',
+  '娯楽',
+  'その他',
+  'sekolah',
+  'kerja',
+  'tugasan peribadi',
+  'hiburan',
+  'lain-lain',
+  '학교',
+  '업무',
+  '개인 작업',
+  '엔터테인먼트',
+  '기타'
+]);
+
+function matchesSignupContinuePattern(text, pattern = SIGNUP_CONTINUE_PATTERN) {
+  return pattern.test(text) || EXTRA_SIGNUP_CONTINUE_PATTERN.test(text);
+}
+
+function matchesContinueActionPattern(text) {
+  return CONTINUE_ACTION_PATTERN.test(text) || EXTRA_CONTINUE_ACTION_PATTERN.test(text);
+}
+
+function matchesStep5ConsentPagePattern(text) {
+  return STEP5_CONSENT_PAGE_PATTERN.test(text) || EXTRA_STEP5_CONSENT_PAGE_PATTERN.test(text);
+}
+
+function matchesStep5ConsentAgreeAllPattern(text) {
+  return STEP5_CONSENT_AGREE_ALL_PATTERN.test(text) || EXTRA_STEP5_CONSENT_AGREE_ALL_PATTERN.test(text);
+}
+
+function matchesStep5ConsentRequiredPattern(text) {
+  return STEP5_CONSENT_REQUIRED_PATTERN.test(text) || EXTRA_STEP5_CONSENT_REQUIRED_PATTERN.test(text);
+}
+
+function matchesStep5ConsentOptionalPattern(text) {
+  return STEP5_CONSENT_OPTIONAL_PATTERN.test(text) || EXTRA_STEP5_CONSENT_OPTIONAL_PATTERN.test(text);
+}
+
+function matchesStep5ConsentErrorPattern(text) {
+  return STEP5_CONSENT_ERROR_PATTERN.test(text) || EXTRA_STEP5_CONSENT_ERROR_PATTERN.test(text);
+}
+
+function matchesStep5OnboardingPagePattern(text) {
+  return STEP5_ONBOARDING_PAGE_PATTERN.test(text) || EXTRA_STEP5_ONBOARDING_PAGE_PATTERN.test(text);
+}
+
+function matchesStep5OnboardingSkipPattern(text) {
+  return STEP5_ONBOARDING_SKIP_PATTERN.test(text) || EXTRA_STEP5_ONBOARDING_SKIP_PATTERN.test(text);
+}
+
+function matchesStep5OnboardingOptionPattern(text) {
+  return STEP5_ONBOARDING_OPTION_PATTERN.test(text) || EXTRA_STEP5_ONBOARDING_OPTION_PATTERN.test(text);
+}
 const AUTH_TIMEOUT_ERROR_TITLE_PATTERN = /糟糕，出错了|something\s+went\s+wrong|oops/i;
-const AUTH_TIMEOUT_ERROR_DETAIL_PATTERN = /operation\s+timed\s+out|timed\s+out|请求超时|操作超时/i;
+const AUTH_TIMEOUT_ERROR_DETAIL_PATTERN = /operation\s+timed\s+out|timed\s+out|请求超时|操作超时|invalid[_\s-]*state|验证过程中出错|verification\s+process|route\s+error|method\s+not\s+allowed/i;
 const SIGNUP_EMAIL_EXISTS_PATTERN = /与此电子邮件地址相关联的帐户已存在|account\s+associated\s+with\s+this\s+email\s+address\s+already\s+exists|email\s+address.*already\s+exists/i;
 
 function getVerificationErrorText() {
@@ -914,9 +2025,7 @@ function isStep5Ready() {
 }
 
 function getPageTextSnapshot() {
-  return (document.body?.innerText || document.body?.textContent || '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return normalizePatternText(document.body?.innerText || document.body?.textContent || '');
 }
 
 function getOAuthConsentForm() {
@@ -934,7 +2043,7 @@ function getPrimaryContinueButton() {
       if (!isVisibleElement(el)) return false;
 
       const ddActionName = el.getAttribute?.('data-dd-action-name') || '';
-      return /continue|agree|allow|authorize|confirm/i.test(ddActionName) || CONTINUE_ACTION_PATTERN.test(getActionText(el));
+      return /continue|agree|allow|authorize|confirm/i.test(ddActionName) || matchesContinueActionPattern(getActionText(el));
     });
     if (formContinueButton) {
       return formContinueButton;
@@ -958,7 +2067,7 @@ function getPrimaryContinueButton() {
     if (!isVisibleElement(el)) return false;
 
     const ddActionName = el.getAttribute?.('data-dd-action-name') || '';
-    return /continue|agree|allow|authorize|confirm/i.test(ddActionName) || CONTINUE_ACTION_PATTERN.test(getActionText(el));
+    return /continue|agree|allow|authorize|confirm/i.test(ddActionName) || matchesContinueActionPattern(getActionText(el));
   }) || null;
 }
 
@@ -1415,19 +2524,19 @@ function findStep5RequiredConsentCheckboxes() {
   if (!checkboxItems.length) return [];
 
   const pageText = getPageTextSnapshot();
-  const consentUiVisible = STEP5_CONSENT_PAGE_PATTERN.test(pageText);
+  const consentUiVisible = matchesStep5ConsentPagePattern(pageText);
   const fallbackToAllVisible = consentUiVisible && checkboxItems.length <= 6;
 
   return checkboxItems
     .map((item) => {
       const { el, index, text } = item;
-      const required = STEP5_CONSENT_REQUIRED_PATTERN.test(text);
-      const optional = STEP5_CONSENT_OPTIONAL_PATTERN.test(text);
-      const agreeAll = STEP5_CONSENT_AGREE_ALL_PATTERN.test(text);
+      const required = matchesStep5ConsentRequiredPattern(text);
+      const optional = matchesStep5ConsentOptionalPattern(text);
+      const agreeAll = matchesStep5ConsentAgreeAllPattern(text);
       let score = 0;
       if (agreeAll) score += 100;
       if (required) score += 50;
-      if (STEP5_CONSENT_PAGE_PATTERN.test(text)) score += 20;
+      if (matchesStep5ConsentPagePattern(text)) score += 20;
       if (fallbackToAllVisible && !optional) score += 10;
 
       return {
@@ -1435,7 +2544,7 @@ function findStep5RequiredConsentCheckboxes() {
         index,
         text,
         score,
-        include: (required || STEP5_CONSENT_PAGE_PATTERN.test(text) || (fallbackToAllVisible && !optional)),
+        include: (required || matchesStep5ConsentPagePattern(text) || (fallbackToAllVisible && !optional)),
       };
     })
     .filter((item) => item.include)
@@ -1483,10 +2592,10 @@ function shouldUseStep5FirstConsentOnly(items) {
 
   const firstText = items[0]?.text || '';
   const pageText = getPageTextSnapshot();
-  return STEP5_CONSENT_AGREE_ALL_PATTERN.test(firstText)
+  return matchesStep5ConsentAgreeAllPattern(firstText)
     || (
       /你的年龄是多少|年龄|how\s+old\s+are\s+you|age/i.test(pageText)
-      && STEP5_CONSENT_AGREE_ALL_PATTERN.test(pageText)
+      && matchesStep5ConsentAgreeAllPattern(pageText)
       && items.length <= 6
     );
 }
@@ -1557,7 +2666,7 @@ async function acceptStep5RequiredConsents() {
 }
 
 function getStep5ConsentErrorText() {
-  return getStep5VisibleFeedbackTexts().find((text) => STEP5_CONSENT_ERROR_PATTERN.test(text)) || '';
+  return getStep5VisibleFeedbackTexts().find((text) => matchesStep5ConsentErrorPattern(text)) || '';
 }
 
 function getStep5ErrorText() {
@@ -1565,8 +2674,116 @@ function getStep5ErrorText() {
   return messages.find((text) => STEP5_SUBMIT_ERROR_PATTERN.test(text)) || '';
 }
 
+function findStep5ActionByMatcher(matcher, { allowDisabled = false } = {}) {
+  const candidates = Array.from(document.querySelectorAll(SIGNUP_ACTION_SELECTOR))
+    .filter((el) => isVisibleElement(el))
+    .filter((el) => allowDisabled || isActionEnabled(el))
+    .filter((el) => !SOCIAL_AUTH_ACTION_PATTERN.test(getActionText(el)));
+
+  const scored = candidates
+    .map((el, index) => {
+      const text = getActionText(el);
+      if (!text || !matcher(text, el)) return null;
+
+      let score = 0;
+      if (String(el.tagName || '').toLowerCase() === 'button') score += 10;
+      if (String(el.getAttribute?.('type') || el.type || '').toLowerCase() === 'submit') score += 8;
+      if (String(el.getAttribute?.('role') || '').toLowerCase() === 'button') score += 5;
+
+      return { el, text, score, index };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+
+  return scored[0]?.el || null;
+}
+
+function getStep5OnboardingOptionCandidates() {
+  const selectors = [
+    'button',
+    'label',
+    '[role="button"]',
+    '[role="radio"]',
+    '[role="option"]',
+    '[tabindex]',
+    'li',
+    'div',
+    'span',
+  ].join(', ');
+  const seen = new Set();
+
+  return Array.from(document.querySelectorAll(selectors))
+    .map((el, index) => {
+      const target = el.closest?.('button, label, [role="button"], [role="radio"], [role="option"], [tabindex], li, div, span') || el;
+      if (!target || seen.has(target) || !isVisibleElement(target)) return null;
+
+      const text = getActionText(target);
+      if (!text || text.length > 40) return null;
+      if (!matchesStep5OnboardingOptionPattern(text)) return null;
+      if (matchesStep5OnboardingSkipPattern(text) || matchesContinueActionPattern(text) || SOCIAL_AUTH_ACTION_PATTERN.test(text)) {
+        return null;
+      }
+
+      seen.add(target);
+      let score = 0;
+      if (/其他|other|otro|autre|andere|outro|altro|другое|その他|기타/i.test(text)) score += 25;
+      if (/个人任务|personal|tareas\s+personales|taches\s+personnelles|personliche\s+aufgaben|tarefas\s+pessoais|attivita\s+personali|личные\s+задачи|個人的|개인\s+작업/i.test(text)) score += 18;
+      if (/工作|work|trabajo|travail|arbeit|lavoro|работы|仕事|업무/i.test(text)) score += 12;
+      if (/学校|school|escuela|etudes|schule|escola|scuola|учебы/i.test(text)) score += 10;
+
+      return { el: target, text, score, index };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+}
+
+function isStep5OnboardingPage() {
+  const pageText = getPageTextSnapshot();
+  if (!matchesStep5OnboardingPagePattern(pageText)) {
+    return false;
+  }
+
+  const skipAction = findStep5ActionByMatcher((text) => matchesStep5OnboardingSkipPattern(text), { allowDisabled: true });
+  const nextAction = findStep5ActionByMatcher((text) => matchesContinueActionPattern(text), { allowDisabled: true });
+  const options = getStep5OnboardingOptionCandidates();
+
+  return Boolean(skipAction || nextAction || options.length >= 2);
+}
+
+async function handleStep5OnboardingPage() {
+  if (!isStep5OnboardingPage()) {
+    return { handled: false };
+  }
+
+  const skipAction = findStep5ActionByMatcher((text) => matchesStep5OnboardingSkipPattern(text));
+  if (skipAction) {
+    await clickSignupAction(skipAction, '步骤 5 使用场景“跳过”按钮');
+    log(`步骤 5：已识别到 ChatGPT 使用场景页，自动点击“${getActionText(skipAction) || '跳过'}”。`, 'ok');
+    await sleep(600);
+    return { handled: true, mode: 'skip' };
+  }
+
+  const option = getStep5OnboardingOptionCandidates()[0];
+  if (option) {
+    await clickSignupAction(option.el, `步骤 5 使用场景选项（${option.text || 'option'}）`);
+    log(`步骤 5：已在使用场景页自动选择“${option.text || '选项'}”。`, 'info');
+    await sleep(350);
+  }
+
+  const nextAction = findStep5ActionByMatcher((text) => matchesContinueActionPattern(text));
+  if (nextAction) {
+    await clickSignupAction(nextAction, '步骤 5 使用场景“下一步”按钮');
+    log(`步骤 5：已识别到 ChatGPT 使用场景页，自动点击“${getActionText(nextAction) || '下一步'}”。`, 'ok');
+    await sleep(600);
+    return { handled: true, mode: option ? 'select-and-next' : 'next' };
+  }
+
+  return { handled: false };
+}
+
 async function waitForStep5SubmitOutcome(timeout = 15000) {
   const start = Date.now();
+  let onboardingHandled = false;
 
   while (Date.now() - start < timeout) {
     throwIfStopped();
@@ -1589,6 +2806,19 @@ async function waitForStep5SubmitOutcome(timeout = 15000) {
       return { success: true };
     }
 
+    if (isStep5OnboardingPage()) {
+      const onboardingResult = await handleStep5OnboardingPage();
+      if (onboardingResult.handled) {
+        onboardingHandled = true;
+        return {
+          success: true,
+          onboardingPage: true,
+          onboardingHandled: true,
+          onboardingMode: onboardingResult.mode || '',
+        };
+      }
+    }
+
     await sleep(150);
   }
 
@@ -1602,6 +2832,14 @@ async function waitForStep5SubmitOutcome(timeout = 15000) {
     return { invalidProfile: true, errorText };
   }
 
+  if (isStep5OnboardingPage()) {
+    return {
+      onboardingBlocked: true,
+      onboardingHandled,
+      errorText: '已进入 ChatGPT 使用场景页，但未能自动点击“跳过”或“下一步”。',
+    };
+  }
+
   return {
     invalidProfile: true,
     errorText: '提交后未进入下一阶段，请检查生日是否真正被页面接受。',
@@ -1612,9 +2850,76 @@ function isSignupPasswordPage() {
   return /\/create-account\/password(?:[/?#]|$)/i.test(location.pathname || '');
 }
 
+const SIGNUP_PASSWORD_INPUT_SELECTOR = [
+  'input[type="password"]',
+  'input[autocomplete="new-password"]',
+  'input[autocomplete="current-password"]',
+  'input[autocomplete="password"]',
+  'input[name="password"]',
+  'input[name*="password" i]',
+  'input[id*="password" i]',
+  'input[placeholder*="password" i]',
+  'input[placeholder*="密码"]',
+  'input[aria-label*="password" i]',
+  'input[aria-label*="密码"]',
+].join(', ');
+
+function scoreSignupPasswordInput(input) {
+  if (!input || !isVisibleElement(input) || input.disabled || input.readOnly) return -1;
+
+  const type = String(input.getAttribute('type') || input.type || 'text').toLowerCase();
+  const name = String(input.getAttribute('name') || '').toLowerCase();
+  const id = String(input.getAttribute('id') || '').toLowerCase();
+  const autocomplete = String(input.getAttribute('autocomplete') || '').toLowerCase();
+  const placeholder = normalizeEmailCandidateText(input.getAttribute('placeholder') || '');
+  const ariaLabel = normalizeEmailCandidateText(input.getAttribute('aria-label') || '');
+  const labelText = getInputLabelText(input);
+  const nearbyText = getInputNearbyText(input);
+  const identityText = normalizeEmailCandidateText([
+    type,
+    name,
+    id,
+    autocomplete,
+    placeholder,
+    ariaLabel,
+    labelText,
+  ].join(' '));
+  const contextText = normalizeEmailCandidateText(`${identityText} ${nearbyText}`);
+
+  if (/code|otp|verification|验证码|邮箱|email/i.test(identityText) && !/password|密码/i.test(identityText)) {
+    return -1;
+  }
+
+  let score = 0;
+  if (type === 'password') score += 60;
+  if (autocomplete === 'new-password' || autocomplete === 'current-password' || autocomplete === 'password') score += 40;
+  if (/password|passwd|passcode/.test(name)) score += 35;
+  if (/password|passwd|passcode/.test(id)) score += 28;
+  if (/(password|密码)/i.test(placeholder)) score += 45;
+  if (/(password|密码)/i.test(ariaLabel)) score += 40;
+  if (/(password|密码)/i.test(labelText)) score += 40;
+  if (/create\s+password|密码|chatgpt|openai|continue|继续|创建/i.test(nearbyText)) score += 18;
+  if (isSignupPasswordPage()) score += 20;
+  if (/create\s+password|创建密码|use\s+this\s+password|使用此密码/i.test(contextText)) score += 20;
+
+  return score;
+}
+
 function getSignupPasswordInput() {
-  const input = document.querySelector('input[type="password"]');
-  return input && isVisibleElement(input) ? input : null;
+  const candidates = Array.from(document.querySelectorAll(SIGNUP_PASSWORD_INPUT_SELECTOR))
+    .map((input, index) => ({ input, score: scoreSignupPasswordInput(input), index }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+
+  return candidates[0]?.input || null;
+}
+
+function hasSignupPasswordPageSignals() {
+  if (isSignupPasswordPage()) return true;
+
+  const text = getPageTextSnapshot();
+  return /创建密码|设置密码|密码|create\s+password|use\s+this\s+password/i.test(text)
+    && /继续|continue|next|submit|确认|创建/i.test(text);
 }
 
 function getSignupPasswordSubmitButton({ allowDisabled = false } = {}) {
@@ -1712,8 +3017,9 @@ function getLoginSubmitButton({ allowDisabled = false } = {}) {
   return Array.from(candidates).find((el) => {
     if (!isVisibleElement(el) || (!allowDisabled && !isActionEnabled(el))) return false;
     const text = getActionText(el);
-    if (!text || ONE_TIME_CODE_LOGIN_PATTERN.test(text)) return false;
-    return /continue|next|submit|sign\s*in|log\s*in|confirm|继续|下一步|提交|确认|确定|登录/i.test(text);
+    if (!text || ONE_TIME_CODE_LOGIN_PATTERN.test(text) || EXTRA_ONE_TIME_CODE_LOGIN_PATTERN.test(text)) return false;
+    return /continue|next|submit|sign\s*in|log\s*in|confirm|继续|下一步|提交|确认|确定|登录/i.test(text)
+      || EXTRA_CONTINUE_ACTION_PATTERN.test(text);
   }) || null;
 }
 
@@ -1952,14 +3258,6 @@ function inspectSignupVerificationState() {
     return { state: 'verification' };
   }
 
-  if (isSignupPasswordErrorPage()) {
-    const timeoutPage = getSignupPasswordTimeoutErrorPageState();
-    return {
-      state: 'error',
-      retryButton: timeoutPage?.retryButton || null,
-    };
-  }
-
   if (isSignupEmailAlreadyExistsPage()) {
     return { state: 'email_exists' };
   }
@@ -1969,6 +3267,22 @@ function inspectSignupVerificationState() {
     return {
       state: 'password',
       passwordInput,
+      submitButton: getSignupPasswordSubmitButton({ allowDisabled: true }),
+    };
+  }
+
+  if (isSignupPasswordErrorPage()) {
+    const timeoutPage = getSignupPasswordTimeoutErrorPageState();
+    return {
+      state: 'error',
+      retryButton: timeoutPage?.retryButton || null,
+    };
+  }
+
+  if (hasSignupPasswordPageSignals()) {
+    return {
+      state: 'password',
+      passwordInput: null,
       submitButton: getSignupPasswordSubmitButton({ allowDisabled: true }),
     };
   }
@@ -1983,7 +3297,7 @@ async function waitForSignupVerificationTransition(timeout = 5000) {
     throwIfStopped();
 
     const snapshot = inspectSignupVerificationState();
-    if (snapshot.state === 'step5' || snapshot.state === 'verification' || snapshot.state === 'error' || snapshot.state === 'email_exists') {
+    if (snapshot.state === 'step5' || snapshot.state === 'verification' || snapshot.state === 'error' || snapshot.state === 'email_exists' || snapshot.state === 'password') {
       return snapshot;
     }
 
@@ -2003,7 +3317,7 @@ async function prepareSignupVerificationFlow(payload = {}, timeout = 30000) {
     throwIfStopped();
 
     const roundNo = recoveryRound + 1;
-    log(`步骤 4：等待页面进入验证码阶段（第 ${roundNo}/${maxRecoveryRounds} 轮，先等待 5 秒）...`, 'info');
+    log(`步骤 4：正在检测当前页面状态，若出现密码框会先自动补密码（第 ${roundNo}/${maxRecoveryRounds} 轮）...`, 'info');
     const snapshot = await waitForSignupVerificationTransition(5000);
 
     if (snapshot.state === 'step5') {
@@ -2040,10 +3354,17 @@ async function prepareSignupVerificationFlow(payload = {}, timeout = 30000) {
         throw new Error('当前回到了密码页，但没有可用密码，无法自动重新提交。');
       }
 
-      if ((snapshot.passwordInput.value || '') !== password) {
+      const passwordInput = snapshot.passwordInput || await waitForSignupPasswordInput(5000).catch(() => null);
+      if (!passwordInput) {
+        throw new Error(`步骤 4：已识别为密码页，但未找到可填写的密码框。URL: ${location.href}`);
+      }
+
+      if ((passwordInput.value || '') !== password) {
         log('步骤 4：页面仍停留在密码页，正在重新填写密码...', 'warn');
-        await humanPause(450, 1100);
-        fillInput(snapshot.passwordInput, password);
+        const refilled = await fillSignupPasswordInputRobustly(passwordInput, password);
+        if (!refilled) {
+          throw new Error(`步骤 4：密码页重新填写密码失败。URL: ${location.href}`);
+        }
       }
 
       if (snapshot.submitButton && isActionEnabled(snapshot.submitButton)) {
@@ -2854,14 +4175,34 @@ async function step5_fillNameBirthday(payload) {
 
         const valueStr = String(value);
         for (const char of valueStr) {
-          el.dispatchEvent(new KeyboardEvent('keydown', { key: char, code: `Digit${char}`, bubbles: true }));
-          el.dispatchEvent(new KeyboardEvent('keypress', { key: char, code: `Digit${char}`, bubbles: true }));
-          el.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertText', data: char, bubbles: true }));
-          el.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: char, bubbles: true }));
+          el.dispatchEvent(
+            typeof createKeyboardEventCompat === 'function'
+              ? createKeyboardEventCompat('keydown', { key: char, code: `Digit${char}`, bubbles: true })
+              : new KeyboardEvent('keydown', { key: char, code: `Digit${char}`, bubbles: true })
+          );
+          el.dispatchEvent(
+            typeof createKeyboardEventCompat === 'function'
+              ? createKeyboardEventCompat('keypress', { key: char, code: `Digit${char}`, bubbles: true })
+              : new KeyboardEvent('keypress', { key: char, code: `Digit${char}`, bubbles: true })
+          );
+          el.dispatchEvent(
+            typeof createInputEventCompat === 'function'
+              ? createInputEventCompat('beforeinput', { inputType: 'insertText', data: char, bubbles: true })
+              : new InputEvent('beforeinput', { inputType: 'insertText', data: char, bubbles: true })
+          );
+          el.dispatchEvent(
+            typeof createInputEventCompat === 'function'
+              ? createInputEventCompat('input', { inputType: 'insertText', data: char, bubbles: true })
+              : new InputEvent('input', { inputType: 'insertText', data: char, bubbles: true })
+          );
           await sleep(50);
         }
 
-        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Tab', code: 'Tab', bubbles: true }));
+        el.dispatchEvent(
+          typeof createKeyboardEventCompat === 'function'
+            ? createKeyboardEventCompat('keyup', { key: 'Tab', code: 'Tab', bubbles: true })
+            : new KeyboardEvent('keyup', { key: 'Tab', code: 'Tab', bubbles: true })
+        );
         el.blur();
         await sleep(100);
       }
@@ -2940,6 +4281,14 @@ async function step5_fillNameBirthday(payload) {
     throw new Error(`步骤 5：${outcome.errorText}`);
   }
 
+  if (outcome.onboardingBlocked) {
+    throw new Error(`步骤 5：${outcome.errorText}`);
+  }
+
   log(`步骤 5：资料已通过。`, 'ok');
-  reportComplete(5, { addPhonePage: Boolean(outcome.addPhonePage) });
+  reportComplete(5, {
+    addPhonePage: Boolean(outcome.addPhonePage),
+    onboardingPage: Boolean(outcome.onboardingPage),
+    onboardingHandled: Boolean(outcome.onboardingHandled),
+  });
 }

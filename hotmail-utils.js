@@ -35,11 +35,16 @@
 
   function extractVerificationCode(text) {
     const source = String(text || '');
-    const matchCn = source.match(/(?:代码为|验证码[^0-9]*?)[\s：:]*(\d{6})/i);
-    if (matchCn) return matchCn[1];
-
-    const matchEn = source.match(/code(?:\s+is|[\s:])+(\d{6})/i);
-    if (matchEn) return matchEn[1];
+    const contextualPatterns = [
+      /(?:验证码|校验码|代码|登录码|安全码)[^0-9]{0,32}(\d{6})/i,
+      /(?:認証コード|確認コード|ログインコード|セキュリティコード|ワンタイムコード|kod\s+(?:pengesahan|keselamatan|log\s*masuk|sekali\s+guna))[^0-9]{0,32}(\d{6})/i,
+      /(?:your\s+)?(?:temporary\s+)?(?:chatgpt\s+|openai\s+)?(?:login\s+|verification\s+|security\s+|one[-\s]*time\s+)?(?:code|passcode)(?:\s+is|[\s:：])?[^0-9]{0,32}(\d{6})/i,
+      /\b(\d{6})\b[^A-Za-z0-9]{0,32}(?:is\s+)?(?:your\s+)?(?:temporary\s+)?(?:chatgpt\s+|openai\s+)?(?:login\s+|verification\s+|security\s+|one[-\s]*time\s+)?(?:code|passcode)/i,
+    ];
+    for (const pattern of contextualPatterns) {
+      const match = source.match(pattern);
+      if (match) return match[1];
+    }
 
     const matchStandalone = source.match(/\b(\d{6})\b/);
     return matchStandalone ? matchStandalone[1] : null;

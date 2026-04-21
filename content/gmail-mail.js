@@ -77,6 +77,59 @@ function normalizeMinuteTimestamp(timestamp) {
   return date.getTime();
 }
 
+function escapeRegExp(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeTargetEmailText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[\u200b-\u200d\uFEFF]/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+function buildLooseEmailPartPattern(value) {
+  return escapeRegExp(value)
+    .replace(/\\\./g, '\\s*\\.\\s*')
+    .replace(/\\\+/g, '\\s*\\+\\s*')
+    .replace(/\\\-/g, '\\s*-\\s*')
+    .replace(/_/g, '\\s*_\\s*');
+}
+
+function buildLooseTargetEmailPatterns(targetEmail) {
+  const normalizedTarget = String(targetEmail || '').trim().toLowerCase();
+  const atIndex = normalizedTarget.indexOf('@');
+  if (atIndex <= 0 || atIndex >= normalizedTarget.length - 1) {
+    return [];
+  }
+
+  const localPattern = buildLooseEmailPartPattern(normalizedTarget.slice(0, atIndex));
+  const domainPattern = buildLooseEmailPartPattern(normalizedTarget.slice(atIndex + 1));
+  return [
+    new RegExp(`${localPattern}\\s*@\\s*${domainPattern}`, 'i'),
+    new RegExp(`${localPattern}\\s*=\\s*${domainPattern}`, 'i'),
+  ];
+}
+
+function extractLooseEmails(text) {
+  const normalized = String(text || '')
+    .toLowerCase()
+    .replace(/[\u200b-\u200d\uFEFF]/g, '')
+    .replace(/\s*([@=.+\-_])\s*/g, '$1')
+    .replace(/=/g, '@');
+  const matches = normalized.match(/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/ig) || [];
+  return [...new Set(matches.map((item) => item.toLowerCase()))];
+}
+
+function extractEmails(text) {
+  const exactMatches = String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig) || [];
+  return [...new Set([
+    ...exactMatches.map((item) => item.toLowerCase()),
+    ...extractLooseEmails(text),
+  ])];
+}
+
 function getTargetEmailMatchState(text, targetEmail) {
   const normalizedTarget = String(targetEmail || '').trim().toLowerCase();
   if (!normalizedTarget) {
@@ -84,18 +137,34 @@ function getTargetEmailMatchState(text, targetEmail) {
   }
 
   const normalizedText = String(text || '').toLowerCase();
-  if (normalizedText.includes(normalizedTarget)) {
+  const compactText = normalizeTargetEmailText(text);
+  const compactTarget = normalizeTargetEmailText(normalizedTarget);
+  if (normalizedText.includes(normalizedTarget) || (compactTarget && compactText.includes(compactTarget))) {
     return { matches: true, hasExplicitEmail: true };
   }
 
   const atIndex = normalizedTarget.indexOf('@');
   if (atIndex > 0) {
     const encodedTarget = `${normalizedTarget.slice(0, atIndex)}=${normalizedTarget.slice(atIndex + 1)}`;
-    if (normalizedText.includes(encodedTarget)) {
+    const compactEncodedTarget = normalizeTargetEmailText(encodedTarget);
+    if (normalizedText.includes(encodedTarget) || (compactEncodedTarget && compactText.includes(compactEncodedTarget))) {
       return { matches: true, hasExplicitEmail: true };
     }
   }
-  return { matches: false, hasExplicitEmail: false };
+
+  if (buildLooseTargetEmailPatterns(normalizedTarget).some((pattern) => pattern.test(text || ''))) {
+    return { matches: true, hasExplicitEmail: true };
+  }
+
+  const emails = extractEmails(text);
+  if (!emails.length) {
+    return { matches: false, hasExplicitEmail: false };
+  }
+
+  return {
+    matches: emails.includes(normalizedTarget),
+    hasExplicitEmail: true,
+  };
 }
 
 const MONTH_INDEX_MAP = {
@@ -168,11 +237,16 @@ function parseGmailTimestampText(rawText) {
 function extractVerificationCode(text) {
   const normalized = String(text || '');
 
-  const cnMatch = normalized.match(/(?:验证码|代码)[^0-9]{0,16}(\d{6})/i);
-  if (cnMatch) return cnMatch[1];
-
-  const enMatch = normalized.match(/(?:verification\s+code|temporary\s+verification\s+code|your\s+chatgpt\s+code|code(?:\s+is)?)[^0-9]{0,16}(\d{6})/i);
-  if (enMatch) return enMatch[1];
+  const contextualPatterns = [
+    /(?:验证码|校验码|代码|登录码|安全码)[^0-9]{0,32}(\d{6})/i,
+    /(?:認証コード|確認コード|ログインコード|セキュリティコード|ワンタイムコード|kod\s+(?:pengesahan|keselamatan|log\s*masuk|sekali\s+guna))[^0-9]{0,32}(\d{6})/i,
+    /(?:your\s+)?(?:temporary\s+)?(?:chatgpt\s+|openai\s+)?(?:login\s+|verification\s+|security\s+|one[-\s]*time\s+)?(?:code|passcode)(?:\s+is|[\s:：])?[^0-9]{0,32}(\d{6})/i,
+    /\b(\d{6})\b[^A-Za-z0-9]{0,32}(?:is\s+)?(?:your\s+)?(?:temporary\s+)?(?:chatgpt\s+|openai\s+)?(?:login\s+|verification\s+|security\s+|one[-\s]*time\s+)?(?:code|passcode)/i,
+  ];
+  for (const pattern of contextualPatterns) {
+    const match = normalized.match(pattern);
+    if (match) return match[1];
+  }
 
   const plainMatch = normalized.match(/\b(\d{6})\b/);
   if (plainMatch) return plainMatch[1];
@@ -615,6 +689,9 @@ async function handlePollEmail(step, payload) {
         }
 
         const previewTargetState = getTargetEmailMatchState(preview.combinedText, targetEmail);
+        if (targetEmail && previewTargetState.hasExplicitEmail && !previewTargetState.matches) {
+          continue;
+        }
         const previewCode = extractVerificationCode(preview.combinedText);
         if (previewCode) {
           if (excludedCodeSet.has(previewCode)) {
@@ -641,6 +718,9 @@ async function handlePollEmail(step, payload) {
 
         const openedText = await openRowAndGetMessageText(row);
         const openedTargetState = getTargetEmailMatchState(openedText, targetEmail);
+        if (targetEmail && openedTargetState.hasExplicitEmail && !openedTargetState.matches) {
+          continue;
+        }
         const bodyCode = extractVerificationCode(openedText);
         if (!bodyCode) {
           continue;

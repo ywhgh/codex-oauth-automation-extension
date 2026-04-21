@@ -142,35 +142,96 @@ function matchesMailFilters(text, senderFilters, subjectFilters) {
 }
 
 function extractVerificationCode(text, strictChatGPTCodeOnly = false) {
+  const source = String(text || '');
   if (strictChatGPTCodeOnly) {
-    const strictMatch = text.match(/your\s+chatgpt\s+code\s+is\s+(\d{6})/i);
-    return strictMatch ? strictMatch[1] : null;
+    const strictPatterns = [
+      /your\s+(?:temporary\s+)?chatgpt\s+(?:login\s+|verification\s+)?code(?:\s+is|[\s:：])?[^0-9]{0,24}(\d{6})/i,
+      /(?:openai|chatgpt)[^0-9]{0,80}\b(\d{6})\b/i,
+    ];
+    for (const pattern of strictPatterns) {
+      const strictMatch = source.match(pattern);
+      if (strictMatch) return strictMatch[1];
+    }
+    return null;
   }
 
-  const matchCn = text.match(/(?:代码为|验证码[^0-9]*?)[\s：:]*(\d{6})/);
-  if (matchCn) return matchCn[1];
+  const contextualPatterns = [
+    /(?:验证码|校验码|代码|登录码|安全码)[^0-9]{0,32}(\d{6})/i,
+    /(?:認証コード|確認コード|ログインコード|セキュリティコード|ワンタイムコード|kod\s+(?:pengesahan|keselamatan|log\s*masuk|sekali\s+guna))[^0-9]{0,32}(\d{6})/i,
+    /(?:your\s+)?(?:temporary\s+)?(?:chatgpt\s+|openai\s+)?(?:login\s+|verification\s+|security\s+|one[-\s]*time\s+)?(?:code|passcode)(?:\s+is|[\s:：])?[^0-9]{0,32}(\d{6})/i,
+    /\b(\d{6})\b[^A-Za-z0-9]{0,32}(?:is\s+)?(?:your\s+)?(?:temporary\s+)?(?:chatgpt\s+|openai\s+)?(?:login\s+|verification\s+|security\s+|one[-\s]*time\s+)?(?:code|passcode)/i,
+  ];
+  for (const pattern of contextualPatterns) {
+    const match = source.match(pattern);
+    if (match) return match[1];
+  }
 
-  const matchChatGPT = text.match(/your\s+chatgpt\s+code\s+is\s+(\d{6})/i);
-  if (matchChatGPT) return matchChatGPT[1];
-
-  const matchEn = text.match(/code[:\s]+is[:\s]+(\d{6})|code[:\s]+(\d{6})/i);
-  if (matchEn) return matchEn[1] || matchEn[2];
-
-  const match6 = text.match(/\b(\d{6})\b/);
+  const match6 = source.match(/\b(\d{6})\b/);
   if (match6) return match6[1];
 
   return null;
 }
 
+function extractLooseEmails(text) {
+  const normalized = String(text || '')
+    .toLowerCase()
+    .replace(/[\u200b-\u200d\uFEFF]/g, '')
+    .replace(/\s*([@=.+\-_])\s*/g, '$1')
+    .replace(/=/g, '@');
+  const matches = normalized.match(/\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/ig) || [];
+  return [...new Set(matches.map((item) => item.toLowerCase()))];
+}
+
 function extractEmails(text) {
-  const matches = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig) || [];
-  return [...new Set(matches.map(item => item.toLowerCase()))];
+  const exactMatches = String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig) || [];
+  return [...new Set([
+    ...exactMatches.map((item) => item.toLowerCase()),
+    ...extractLooseEmails(text),
+  ])];
 }
 
 function emailMatchesTarget(candidate, targetEmail) {
   const normalizedCandidate = String(candidate || '').trim().toLowerCase();
   const normalizedTarget = String(targetEmail || '').trim().toLowerCase();
   return Boolean(normalizedCandidate && normalizedTarget && normalizedCandidate === normalizedTarget);
+}
+
+function escapeRegExp(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeTargetEmailText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[\u200b-\u200d\uFEFF]/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+function buildLooseEmailPartPattern(value) {
+  return escapeRegExp(value)
+    .replace(/\\\./g, '\\s*\\.\\s*')
+    .replace(/\\\+/g, '\\s*\\+\\s*')
+    .replace(/\\\-/g, '\\s*-\\s*')
+    .replace(/_/g, '\\s*_\\s*');
+}
+
+function buildLooseTargetEmailPatterns(targetEmail) {
+  const normalizedTarget = String(targetEmail || '').trim().toLowerCase();
+  const atIndex = normalizedTarget.indexOf('@');
+  if (atIndex <= 0 || atIndex >= normalizedTarget.length - 1) {
+    return [];
+  }
+
+  const localPart = normalizedTarget.slice(0, atIndex);
+  const domainPart = normalizedTarget.slice(atIndex + 1);
+  const localPattern = buildLooseEmailPartPattern(localPart);
+  const domainPattern = buildLooseEmailPartPattern(domainPart);
+
+  return [
+    new RegExp(`${localPattern}\\s*@\\s*${domainPattern}`, 'i'),
+    new RegExp(`${localPattern}\\s*=\\s*${domainPattern}`, 'i'),
+  ];
 }
 
 function getTargetEmailMatchState(text, targetEmail) {
@@ -180,16 +241,24 @@ function getTargetEmailMatchState(text, targetEmail) {
   }
 
   const normalizedText = String(text || '').toLowerCase();
-  if (normalizedText.includes(normalizedTarget)) {
+  const compactText = normalizeTargetEmailText(text);
+  const compactTarget = normalizeTargetEmailText(normalizedTarget);
+  if (normalizedText.includes(normalizedTarget) || (compactTarget && compactText.includes(compactTarget))) {
     return { matches: true, hasExplicitEmail: true };
   }
 
   const atIndex = normalizedTarget.indexOf('@');
   if (atIndex > 0) {
     const encodedTarget = `${normalizedTarget.slice(0, atIndex)}=${normalizedTarget.slice(atIndex + 1)}`;
-    if (normalizedText.includes(encodedTarget)) {
+    const compactEncodedTarget = normalizeTargetEmailText(encodedTarget);
+    if (normalizedText.includes(encodedTarget) || (compactEncodedTarget && compactText.includes(compactEncodedTarget))) {
       return { matches: true, hasExplicitEmail: true };
     }
+  }
+
+  const loosePatterns = buildLooseTargetEmailPatterns(normalizedTarget);
+  if (loosePatterns.some((pattern) => pattern.test(text || ''))) {
+    return { matches: true, hasExplicitEmail: true };
   }
 
   const emails = extractEmails(text);
@@ -201,6 +270,29 @@ function getTargetEmailMatchState(text, targetEmail) {
     matches: emails.some(email => emailMatchesTarget(email, normalizedTarget)),
     hasExplicitEmail: true,
   };
+}
+
+function getTargetEmailPriority(state = {}) {
+  if (state.matches && state.hasExplicitEmail) return 3;
+  if (state.matches) return 2;
+  if (state.hasExplicitEmail) return 0;
+  return 1;
+}
+
+function compareMailCandidates(left, right) {
+  if ((right.targetPriority || 0) !== (left.targetPriority || 0)) {
+    return (right.targetPriority || 0) - (left.targetPriority || 0);
+  }
+  if (Boolean(right.previewCode) !== Boolean(left.previewCode)) {
+    return Number(Boolean(right.previewCode)) - Number(Boolean(left.previewCode));
+  }
+  if (Boolean(right.isFresh) !== Boolean(left.isFresh)) {
+    return Number(Boolean(right.isFresh)) - Number(Boolean(left.isFresh));
+  }
+  if ((right.itemTimestamp || 0) !== (left.itemTimestamp || 0)) {
+    return (right.itemTimestamp || 0) - (left.itemTimestamp || 0);
+  }
+  return Number(left.index || 0) - Number(right.index || 0);
 }
 
 function parseMailItemTimestamp(item) {
@@ -272,23 +364,163 @@ async function sleepRandom(minMs, maxMs = minMs) {
   await sleep(duration);
 }
 
+function isVisibleElement(element) {
+  if (!element) return false;
+  const rect = element.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  const style = window.getComputedStyle(element);
+  return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+}
+
+function getClickableElement(element) {
+  return element?.closest?.('button, a, [role="button"], [role="link"], [onclick], .el-button, .ant-btn')
+    || element;
+}
+
+function clickElement(element) {
+  const target = getClickableElement(element);
+  if (!target) return false;
+
+  try {
+    if (typeof simulateClick === 'function') {
+      simulateClick(target);
+    } else {
+      target.click();
+    }
+  } catch {
+    target.click?.();
+  }
+
+  return true;
+}
+
 async function refreshInbox() {
   const refreshBtn = document.querySelector(
     '[class*="refresh"], [title*="刷新"], [aria-label*="刷新"], [class*="Refresh"]'
   );
   if (refreshBtn) {
-    simulateClick(refreshBtn);
+    clickElement(refreshBtn);
     await sleepRandom(700, 1200);
     return;
   }
 
-  const inboxLink = document.querySelector(
-    'a[href*="mailList"], [class*="inbox"], [class*="Inbox"], [title*="收件箱"]'
-  );
+  const inboxLink = findInboxLink();
   if (inboxLink) {
-    simulateClick(inboxLink);
+    clickElement(inboxLink);
     await sleepRandom(700, 1200);
   }
+}
+
+function findInboxLink() {
+  const selectors = [
+    'a[href*="mailList"]',
+    'a[href*="inbox" i]',
+    '[class*="inbox" i]',
+    '[title*="收件箱"]',
+    '[aria-label*="收件箱"]',
+    '[title*="Inbox" i]',
+    '[aria-label*="Inbox" i]',
+  ];
+
+  for (const selector of selectors) {
+    try {
+      const candidate = document.querySelector(selector);
+      if (candidate && isVisibleElement(candidate)) return candidate;
+      if (candidate) return candidate;
+    } catch {
+      // Keep compatibility with Chromium forks that may reject newer selector flags.
+    }
+  }
+
+  return Array.from(document.querySelectorAll('a, button, [role="button"], [role="link"], li, span, div'))
+    .find((element) => /收件箱|inbox/i.test((element.textContent || element.getAttribute('title') || '').trim()) && isVisibleElement(element)) || null;
+}
+
+function findDetailBackButton() {
+  const selectors = [
+    '[title*="返回"]',
+    '[aria-label*="返回"]',
+    '[title*="Back" i]',
+    '[aria-label*="Back" i]',
+    '[class*="back" i]',
+    '[class*="return" i]',
+    '[class*="arrow-left" i]',
+    '[class*="left-arrow" i]',
+    '[class*="icon-left" i]',
+    '[class*="icon-back" i]',
+    '.el-icon-back',
+    '.anticon-arrow-left',
+  ];
+
+  for (const selector of selectors) {
+    try {
+      const candidate = Array.from(document.querySelectorAll(selector)).find(isVisibleElement);
+      if (candidate) return candidate;
+    } catch {
+      // Ignore unsupported selector flags and use the geometry fallback below.
+    }
+  }
+
+  const candidates = Array.from(document.querySelectorAll('button, a, [role="button"], [role="link"], [onclick], i, svg, span, div'))
+    .filter(isVisibleElement)
+    .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+    .filter(({ rect }) => (
+      rect.left >= 0
+      && rect.left <= 90
+      && rect.top >= 60
+      && rect.top <= 150
+      && rect.width >= 10
+      && rect.height >= 10
+    ));
+
+  const explicit = candidates.find(({ element }) => {
+    const text = [
+      element.getAttribute('title'),
+      element.getAttribute('aria-label'),
+      element.className,
+      element.textContent,
+    ].filter(Boolean).join(' ');
+    return /返回|back|return|arrow|left/i.test(text);
+  });
+  if (explicit) return explicit.element;
+
+  return candidates
+    .sort((left, right) => left.rect.left - right.rect.left || left.rect.top - right.rect.top)[0]?.element || null;
+}
+
+function findVisibleMailItems() {
+  return findMailItems().filter(isVisibleElement);
+}
+
+async function waitForMailListReady(timeoutMs = 5000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (findVisibleMailItems().length > 0) return true;
+    await sleep(250);
+  }
+  return false;
+}
+
+async function returnToInboxAfterReading() {
+  if (findVisibleMailItems().length > 0) return true;
+
+  const backButton = findDetailBackButton();
+  if (clickElement(backButton)) {
+    if (await waitForMailListReady(6000)) return true;
+  }
+
+  const inboxLink = findInboxLink();
+  if (inboxLink) {
+    clickElement(inboxLink);
+    if (await waitForMailListReady(6000)) return true;
+  }
+
+  if (window.history.length > 1) {
+    window.history.back();
+    if (await waitForMailListReady(6000)) return true;
+  }
+
+  return false;
 }
 
 async function handlePollEmail(step, payload) {
@@ -304,6 +536,9 @@ async function handlePollEmail(step, payload) {
   } = payload;
   const excludedCodeSet = new Set(excludeCodes.filter(Boolean));
   const filterAfterMinute = normalizeMinuteTimestamp(Number(filterAfterTimestamp) || 0);
+  const fallbackAfter = targetEmail
+    ? (Math.max(1, Number(maxAttempts) || 1) + 1)
+    : 3;
 
   log(`步骤 ${step}：开始轮询 2925 邮箱（最多 ${maxAttempts} 次）`);
   if (filterAfterMinute) {
@@ -331,8 +566,6 @@ async function handlePollEmail(step, payload) {
   log(`步骤 ${step}：邮件列表已加载，共 ${initialItems.length} 封邮件`);
   log(`步骤 ${step}：已记录当前 ${existingMailIds.size} 封旧邮件快照`);
 
-  const FALLBACK_AFTER = 3;
-
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     log(`步骤 ${step}：正在轮询 2925 邮箱，第 ${attempt}/${maxAttempts} 次`);
 
@@ -343,37 +576,58 @@ async function handlePollEmail(step, payload) {
 
     const items = findMailItems();
     if (items.length > 0) {
-      const useFallback = attempt > FALLBACK_AFTER;
+      const useFallback = attempt > fallbackAfter;
+      const candidates = items
+        .map((item, index) => {
+          const itemId = getMailItemId(item, index);
+          const itemTimestamp = parseMailItemTimestamp(item);
+          const itemMinute = normalizeMinuteTimestamp(itemTimestamp || 0);
+          const passesTimeFilter = !filterAfterMinute || (itemMinute && itemMinute >= filterAfterMinute);
+          const shouldBypassOldSnapshot = Boolean(filterAfterMinute && passesTimeFilter && itemMinute > 0);
+          const isFresh = !existingMailIds.has(itemId) || shouldBypassOldSnapshot;
 
-      for (let index = 0; index < items.length; index++) {
-        const item = items[index];
-        const itemId = getMailItemId(item, index);
-        const itemTimestamp = parseMailItemTimestamp(item);
-        const itemMinute = normalizeMinuteTimestamp(itemTimestamp || 0);
-        const passesTimeFilter = !filterAfterMinute || (itemMinute && itemMinute >= filterAfterMinute);
-        const shouldBypassOldSnapshot = Boolean(filterAfterMinute && passesTimeFilter && itemMinute > 0);
+          if (!passesTimeFilter) {
+            return null;
+          }
 
-        if (!passesTimeFilter) {
-          continue;
-        }
+          if (!useFallback && !shouldBypassOldSnapshot && existingMailIds.has(itemId)) {
+            return null;
+          }
 
-        if (!useFallback && !shouldBypassOldSnapshot && existingMailIds.has(itemId)) {
-          continue;
-        }
+          const text = getMailItemText(item);
+          if (!matchesMailFilters(text, senderFilters, subjectFilters)) {
+            return null;
+          }
 
-        const text = getMailItemText(item);
-        if (!matchesMailFilters(text, senderFilters, subjectFilters)) {
-          continue;
-        }
+          const previewTargetState = getTargetEmailMatchState(text, targetEmail);
+          if (targetEmail && previewTargetState.hasExplicitEmail && !previewTargetState.matches) {
+            return null;
+          }
 
-        const previewEmails = extractEmails(text);
-        const previewTargetState = getTargetEmailMatchState(text, targetEmail);
+          return {
+            item,
+            index,
+            itemId,
+            itemTimestamp,
+            text,
+            isFresh,
+            previewCode: extractVerificationCode(text, strictChatGPTCodeOnly),
+            previewTargetState,
+            targetPriority: getTargetEmailPriority(previewTargetState),
+          };
+        })
+        .filter(Boolean)
+        .sort(compareMailCandidates);
+
+      for (const candidate of candidates) {
+        const {
+          item,
+          itemId,
+          itemTimestamp,
+          previewCode: code,
+          previewTargetState,
+        } = candidate;
         const previewMatchesTarget = previewTargetState.matches;
-        if (targetEmail && previewEmails.length > 0 && !previewMatchesTarget) {
-          continue;
-        }
-
-        const code = extractVerificationCode(text, strictChatGPTCodeOnly);
         if (code && previewMatchesTarget) {
           if (excludedCodeSet.has(code)) {
             log(`步骤 ${step}：跳过排除的验证码：${code}`, 'info');
@@ -392,36 +646,40 @@ async function handlePollEmail(step, payload) {
           return { ok: true, code, emailTimestamp: Date.now() };
         }
 
-        simulateClick(item);
+        clickElement(item);
         await sleepRandom(1200, 2200);
-        const openedText = document.body?.textContent || '';
-        const bodyCode = extractVerificationCode(openedText, strictChatGPTCodeOnly);
-        const openedTargetState = getTargetEmailMatchState(openedText, targetEmail);
-        if (targetEmail && openedTargetState.hasExplicitEmail && !openedTargetState.matches) {
-          continue;
-        }
-        if (bodyCode) {
-          if (excludedCodeSet.has(bodyCode)) {
-            log(`步骤 ${step}：跳过排除的验证码：${bodyCode}`, 'info');
+        try {
+          const openedText = document.body?.textContent || '';
+          const bodyCode = extractVerificationCode(openedText, strictChatGPTCodeOnly);
+          const openedTargetState = getTargetEmailMatchState(openedText, targetEmail);
+          if (targetEmail && openedTargetState.hasExplicitEmail && !openedTargetState.matches) {
             continue;
           }
-          if (seenCodes.has(bodyCode)) {
-            log(`步骤 ${step}：跳过已处理过的验证码：${bodyCode}`, 'info');
-            continue;
+          if (bodyCode) {
+            if (excludedCodeSet.has(bodyCode)) {
+              log(`步骤 ${step}：跳过排除的验证码：${bodyCode}`, 'info');
+              continue;
+            }
+            if (seenCodes.has(bodyCode)) {
+              log(`步骤 ${step}：跳过已处理过的验证码：${bodyCode}`, 'info');
+              continue;
+            }
+            seenCodes.add(bodyCode);
+            persistSeenCodes();
+            const source = useFallback && existingMailIds.has(itemId) ? '回退匹配邮件正文' : '新邮件正文';
+            const timeLabel = itemTimestamp ? `，时间：${new Date(itemTimestamp).toLocaleString('zh-CN', { hour12: false })}` : '';
+            log(`步骤 ${step}：已在邮件正文中找到验证码：${bodyCode}（来源：${source}${timeLabel}）`, 'ok');
+            await sleep(1000);
+            return { ok: true, code: bodyCode, emailTimestamp: Date.now() };
           }
-          seenCodes.add(bodyCode);
-          persistSeenCodes();
-          const source = useFallback && existingMailIds.has(itemId) ? '回退匹配邮件正文' : '新邮件正文';
-          const timeLabel = itemTimestamp ? `，时间：${new Date(itemTimestamp).toLocaleString('zh-CN', { hour12: false })}` : '';
-          log(`步骤 ${step}：已在邮件正文中找到验证码：${bodyCode}（来源：${source}${timeLabel}）`, 'ok');
-          await sleep(1000);
-          return { ok: true, code: bodyCode, emailTimestamp: Date.now() };
+        } finally {
+          await returnToInboxAfterReading();
         }
       }
     }
 
-    if (attempt === FALLBACK_AFTER + 1) {
-      log(`步骤 ${step}：连续 ${FALLBACK_AFTER} 次未发现新邮件，开始回退到首封匹配邮件`, 'warn');
+    if (!targetEmail && attempt === fallbackAfter + 1) {
+      log(`步骤 ${step}：连续 ${fallbackAfter} 次未发现新邮件，开始回退到首封匹配邮件`, 'warn');
     }
 
     if (attempt < maxAttempts) {

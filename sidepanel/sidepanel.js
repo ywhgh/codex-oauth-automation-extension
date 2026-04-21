@@ -43,6 +43,15 @@ const autoScheduleMeta = document.getElementById('auto-schedule-meta');
 const btnAutoRunNow = document.getElementById('btn-auto-run-now');
 const btnAutoCancelSchedule = document.getElementById('btn-auto-cancel-schedule');
 const btnClearLog = document.getElementById('btn-clear-log');
+const accountHistorySection = document.getElementById('account-history-section');
+const accountHistorySummary = document.getElementById('account-history-summary');
+const accountHistoryListShell = document.getElementById('account-history-list-shell');
+const accountHistoryList = document.getElementById('account-history-list');
+const btnAccountHistoryRefresh = document.getElementById('btn-account-history-refresh');
+const btnAccountHistoryExport = document.getElementById('btn-account-history-export');
+const btnAccountHistoryClear = document.getElementById('btn-account-history-clear');
+const inputAccountHistorySearch = document.getElementById('input-account-history-search');
+const selectAccountHistoryFilter = document.getElementById('select-account-history-filter');
 const configMenuShell = document.getElementById('config-menu-shell');
 const btnConfigMenu = document.getElementById('btn-config-menu');
 const configMenu = document.getElementById('config-menu');
@@ -182,13 +191,9 @@ const STEP_DEFAULT_STATUSES = {
   9: 'pending',
   10: 'pending',
 };
-const FIRST_VISIBLE_STEP = 1;
-const LAST_STEP = 9;
-const VISIBLE_STEPS = Array.from(
-  { length: LAST_STEP - FIRST_VISIBLE_STEP + 1 },
-  (_, index) => FIRST_VISIBLE_STEP + index
-);
+const VISIBLE_STEPS = [1, 3, 4, 5, 6, 7, 8, 9];
 const TOTAL_VISIBLE_STEPS = VISIBLE_STEPS.length;
+const LAST_STEP = VISIBLE_STEPS[VISIBLE_STEPS.length - 1];
 const SKIPPABLE_STEPS = new Set(VISIBLE_STEPS);
 const AUTO_DELAY_MIN_MINUTES = 1;
 const AUTO_DELAY_MAX_MINUTES = 1440;
@@ -247,6 +252,13 @@ let hotmailListExpanded = false;
 let configMenuOpen = false;
 let configActionInFlight = false;
 let currentReleaseSnapshot = null;
+let accountHistoryEntries = [];
+let accountHistoryLoading = false;
+let accountHistoryActionInFlight = false;
+let accountHistoryRefreshTimer = null;
+let accountHistorySearchTerm = '';
+let accountHistoryFilterMode = 'all';
+let revealedAccountHistoryPasswords = new Set();
 
 const EYE_OPEN_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_CLOSED_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19C5 19 1 12 1 12a21.77 21.77 0 0 1 5.06-6.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.86 21.86 0 0 1-2.16 3.19"/><path d="M1 1l22 22"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/></svg>';
@@ -502,8 +514,8 @@ function openActionModal({ title, message, actions, option, alert, buildResult }
 function openAutoStartChoiceDialog(startStep, options = {}) {
   const runningStep = Number.isInteger(options.runningStep) ? options.runningStep : null;
   const continueMessage = runningStep
-    ? `继续当前会先等待步骤 ${runningStep} 完成，再按最新进度自动执行。`
-    : `继续当前会从步骤 ${startStep} 开始自动执行。`;
+    ? `继续当前会先等待${formatVisibleStepLabel(runningStep)}完成，再按最新进度自动执行。`
+    : `继续当前会从${formatVisibleStepLabel(startStep)}开始自动执行。`;
   return openActionModal({
     title: '启动自动',
     message: `检测到当前已有流程进度。${continueMessage}重新开始会清空当前流程进度并从步骤 1 新开一轮。`,
@@ -688,6 +700,351 @@ function downloadTextFile(content, fileName, mimeType = 'application/json;charse
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+}
+
+function buildAccountHistoryExportFilename(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `account-history-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.json`;
+}
+
+function formatAccountHistoryTime(value) {
+  if (!value) return '未记录';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '未记录';
+  return date.toLocaleString('zh-CN', {
+    hour12: false,
+    timeZone: DISPLAY_TIMEZONE,
+  });
+}
+
+function getAccountHistoryEntryKey(entry = {}) {
+  const id = String(entry.id || '').trim();
+  if (id) return id;
+  const email = String(entry.email || '').trim();
+  const createdAt = String(entry.createdAt || '').trim();
+  return `${email}__${createdAt}`;
+}
+
+function getAccountHistoryFinishedTime(entry = {}) {
+  return entry.finishedAt || entry.updatedAt || entry.createdAt || null;
+}
+
+function formatAccountHistoryDuration(startValue, endValue) {
+  const start = new Date(startValue);
+  const end = new Date(endValue);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return '';
+  const totalSeconds = Math.max(0, Math.floor((end.getTime() - start.getTime()) / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes <= 0) {
+    return `${seconds}秒`;
+  }
+  return `${minutes}分${String(seconds).padStart(2, '0')}秒`;
+}
+
+function maskAccountHistoryPassword(password) {
+  const value = String(password || '');
+  if (!value) return '未记录';
+  return '•'.repeat(Math.max(8, Math.min(value.length, 16)));
+}
+
+function getVisibleStepNumber(step) {
+  const numericStep = Math.floor(Number(step));
+  if (!Number.isFinite(numericStep)) return null;
+  const index = VISIBLE_STEPS.indexOf(numericStep);
+  return index >= 0 ? index + 1 : numericStep;
+}
+
+function formatVisibleStepLabel(step) {
+  const visibleStep = getVisibleStepNumber(step);
+  return visibleStep ? `步骤 ${visibleStep}` : '当前步骤';
+}
+
+function formatVisibleStepList(steps = []) {
+  const visibleSteps = steps
+    .map((step) => getVisibleStepNumber(step))
+    .filter((step) => Number.isFinite(step));
+  return visibleSteps.length ? `步骤 ${visibleSteps.join(', ')}` : '';
+}
+
+function getAccountHistoryStatusLabel(entry = {}) {
+  switch (entry.status) {
+    case 'success': return '成功';
+    case 'failed': return '失败';
+    case 'stopped': return '已停止';
+    default: return '进行中';
+  }
+}
+
+function getAccountHistoryStatusClass(entry = {}) {
+  switch (entry.status) {
+    case 'success': return 'success';
+    case 'failed': return 'failed';
+    case 'stopped': return 'stopped';
+    default: return 'running';
+  }
+}
+
+function getAccountHistoryStepText(entry = {}) {
+  if (entry.status === 'success' && entry.successVisibleStep) {
+    return `步骤 ${entry.successVisibleStep}完成`;
+  }
+  if (entry.status === 'failed' && entry.failedVisibleStep) {
+    return `步骤 ${entry.failedVisibleStep}失败`;
+  }
+  if (entry.lastVisibleStep) {
+    return `进行到步骤 ${entry.lastVisibleStep}`;
+  }
+  return '未记录步骤';
+}
+
+function normalizeAccountHistorySearchText(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function getFilteredAccountHistoryEntries(entries = accountHistoryEntries) {
+  const searchTerm = normalizeAccountHistorySearchText(accountHistorySearchTerm);
+
+  return (Array.isArray(entries) ? entries : []).filter((entry) => {
+    if (accountHistoryFilterMode !== 'all' && entry.status !== accountHistoryFilterMode) {
+      return false;
+    }
+
+    if (!searchTerm) {
+      return true;
+    }
+
+    const haystack = normalizeAccountHistorySearchText([
+      entry.email,
+      entry.password,
+      entry.errorMessage,
+      entry.mailProvider,
+      entry.panelMode,
+      getAccountHistoryStatusLabel(entry),
+      getAccountHistoryStepText(entry),
+      entry.oauthUrl,
+      entry.localhostUrl,
+    ].filter(Boolean).join(' '));
+
+    return haystack.includes(searchTerm);
+  });
+}
+
+function updateAccountHistoryControls() {
+  if (!accountHistorySection) return;
+  const disabled = accountHistoryLoading || accountHistoryActionInFlight;
+  if (accountHistoryListShell) {
+    accountHistoryListShell.classList.toggle('is-loading', accountHistoryLoading);
+  }
+  if (btnAccountHistoryRefresh) btnAccountHistoryRefresh.disabled = disabled;
+  if (btnAccountHistoryExport) btnAccountHistoryExport.disabled = disabled || !accountHistoryEntries.length;
+  if (btnAccountHistoryClear) btnAccountHistoryClear.disabled = disabled || !accountHistoryEntries.length;
+}
+
+function renderAccountHistory(entries = accountHistoryEntries) {
+  if (!accountHistorySection || !accountHistoryList || !accountHistorySummary) return;
+
+  accountHistoryEntries = Array.isArray(entries) ? entries : [];
+  const entryKeys = new Set(accountHistoryEntries.map((entry) => getAccountHistoryEntryKey(entry)));
+  revealedAccountHistoryPasswords = new Set(
+    [...revealedAccountHistoryPasswords].filter((entryKey) => entryKeys.has(entryKey))
+  );
+
+  const filteredEntries = getFilteredAccountHistoryEntries(accountHistoryEntries);
+  const successCount = accountHistoryEntries.filter((entry) => entry.status === 'success').length;
+  const failureCount = accountHistoryEntries.filter((entry) => entry.status === 'failed' || entry.status === 'stopped').length;
+
+  if (!accountHistoryEntries.length) {
+    accountHistorySummary.textContent = '还没有本地账号记录。';
+    accountHistoryList.innerHTML = '<div class="account-history-empty">还没有本地账号记录。成功或失败后会自动出现在这里。</div>';
+    updateAccountHistoryControls();
+    return;
+  }
+
+  const summaryParts = [`共 ${accountHistoryEntries.length} 条`, `成功 ${successCount}`, `失败 ${failureCount}`];
+  if (filteredEntries.length !== accountHistoryEntries.length) summaryParts.push(`显示 ${filteredEntries.length} 条`);
+  accountHistorySummary.textContent = summaryParts.join('，');
+
+  if (!filteredEntries.length) {
+    accountHistoryList.innerHTML = '<div class="account-history-empty">没有匹配的账号记录。</div>';
+    updateAccountHistoryControls();
+    return;
+  }
+
+  accountHistoryList.innerHTML = filteredEntries.map((entry) => {
+    const statusClass = getAccountHistoryStatusClass(entry);
+    const entryKey = getAccountHistoryEntryKey(entry);
+    const finishedAt = getAccountHistoryFinishedTime(entry);
+    const durationText = formatAccountHistoryDuration(entry.createdAt, finishedAt);
+    const encodedPassword = encodeURIComponent(String(entry.password || ''));
+    const sourceParts = [
+      `<span>${escapeHtml(getAccountHistoryStepText(entry))}</span>`,
+      entry.mailProvider ? `<span>邮箱源：${escapeHtml(entry.mailProvider)}</span>` : '',
+      entry.panelMode ? `<span>模式：${escapeHtml(entry.panelMode)}</span>` : '',
+      entry.autoRunCurrentRun ? `<span>轮次：${escapeHtml(String(entry.autoRunCurrentRun))}</span>` : '',
+      entry.autoRunAttemptRun ? `<span>重试：${escapeHtml(String(entry.autoRunAttemptRun))}</span>` : '',
+      durationText ? `<span>耗时：${escapeHtml(durationText)}</span>` : '',
+    ].filter(Boolean);
+
+    const errorMessage = entry.errorMessage ? String(entry.errorMessage).trim() : '';
+    const messageText = errorMessage
+      ? `<div class="account-history-message is-error">${escapeHtml(errorMessage)}</div>`
+      : '';
+
+    return `
+      <div class="account-history-item" data-entry-key="${escapeHtml(entryKey)}" data-password="${escapeHtml(encodedPassword)}">
+        <div class="account-history-item-top">
+          <div class="account-history-item-main">
+            <div class="account-history-item-email">${escapeHtml(entry.email || '未记录邮箱')}</div>
+            <div class="account-history-item-password mono">密码：${escapeHtml(entry.password || '未记录')}</div>
+          </div>
+          <span class="account-history-tag ${statusClass}">${escapeHtml(getAccountHistoryStatusLabel(entry))}</span>
+        </div>
+        <div class="account-history-item-meta">
+          <span>创建：${escapeHtml(formatAccountHistoryTime(entry.createdAt))}</span>
+          <span>结束：${escapeHtml(formatAccountHistoryTime(entry.finishedAt || entry.updatedAt))}</span>
+          ${sourceParts.join('')}
+        </div>
+        ${messageText}
+      </div>
+    `;
+  }).join('');
+
+  accountHistoryList.querySelectorAll('.account-history-item').forEach((item) => {
+    const passwordRow = item.querySelector('.account-history-item-password');
+    if (!passwordRow) return;
+
+    const entryKey = String(item.dataset.entryKey || '').trim();
+    const rawPassword = String(item.dataset.password || '');
+    const password = rawPassword ? decodeURIComponent(rawPassword) : '';
+    const passwordVisible = entryKey ? revealedAccountHistoryPasswords.has(entryKey) : false;
+    const passwordText = passwordVisible ? (password || '未记录') : maskAccountHistoryPassword(password);
+
+    passwordRow.innerHTML = `
+      <span class="account-history-password-text">密码：${escapeHtml(passwordText)}</span>
+      ${password ? `
+        <button
+          type="button"
+          class="account-history-password-toggle"
+          data-entry-key="${escapeHtml(entryKey)}"
+          aria-label="${passwordVisible ? '隐藏密码' : '显示密码'}"
+          title="${passwordVisible ? '隐藏密码' : '显示密码'}"
+        >${passwordVisible ? EYE_CLOSED_ICON : EYE_OPEN_ICON}</button>
+      ` : ''}
+    `;
+  });
+
+  updateAccountHistoryControls();
+}
+
+async function refreshAccountHistory(options = {}) {
+  const { silent = false, throwOnError = false } = options;
+  if (!accountHistorySection) return [];
+  if (accountHistoryLoading) return accountHistoryEntries;
+
+  accountHistoryLoading = true;
+  updateAccountHistoryControls();
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: 'GET_ACCOUNT_HISTORY',
+      source: 'sidepanel',
+      payload: {},
+    });
+    if (response?.error) {
+      throw new Error(response.error);
+    }
+    renderAccountHistory(Array.isArray(response?.entries) ? response.entries : []);
+    return accountHistoryEntries;
+  } catch (err) {
+    accountHistorySummary.textContent = `账号记录加载失败：${err.message}`;
+    if (accountHistoryList) {
+      accountHistoryList.innerHTML = `<div class="account-history-empty">账号记录加载失败：${escapeHtml(err.message)}</div>`;
+    }
+    if (!silent) {
+      showToast(`账号记录加载失败：${err.message}`, 'error');
+    }
+    if (throwOnError) {
+      throw err;
+    }
+    return [];
+  } finally {
+    accountHistoryLoading = false;
+    updateAccountHistoryControls();
+  }
+}
+
+function queueAccountHistoryRefresh(options = {}) {
+  const { silent = true, delayMs = 260 } = options;
+  clearTimeout(accountHistoryRefreshTimer);
+  accountHistoryRefreshTimer = setTimeout(() => {
+    refreshAccountHistory({ silent }).catch(() => { });
+  }, delayMs);
+}
+
+async function exportAccountHistoryFile() {
+  if (!accountHistorySection || accountHistoryActionInFlight) return;
+  accountHistoryActionInFlight = true;
+  updateAccountHistoryControls();
+
+  try {
+    const entries = await refreshAccountHistory({ silent: true, throwOnError: true });
+    if (!entries.length) {
+      showToast('还没有可导出的账号记录。', 'warn');
+      return;
+    }
+
+    const payload = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      extensionVersion: chrome.runtime.getManifest()?.version || '',
+      entries,
+    };
+    downloadTextFile(JSON.stringify(payload, null, 2), buildAccountHistoryExportFilename());
+    showToast(`已导出 ${entries.length} 条账号记录`, 'success', 2200);
+  } catch (err) {
+    showToast(`导出账号记录失败：${err.message}`, 'error');
+  } finally {
+    accountHistoryActionInFlight = false;
+    updateAccountHistoryControls();
+  }
+}
+
+async function clearAccountHistory() {
+  if (!accountHistorySection || accountHistoryActionInFlight) return;
+  if (!accountHistoryEntries.length) {
+    showToast('还没有可清空的账号记录。', 'warn');
+    return;
+  }
+
+  const confirmed = await openConfirmModal({
+    title: '清空账号记录',
+    message: `确认清空本地保存的 ${accountHistoryEntries.length} 条账号记录吗？此操作不会影响当前流程配置。`,
+    confirmLabel: '确认清空',
+    confirmVariant: 'btn-danger',
+  });
+  if (!confirmed) return;
+
+  accountHistoryActionInFlight = true;
+  updateAccountHistoryControls();
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: 'CLEAR_ACCOUNT_HISTORY',
+      source: 'sidepanel',
+      payload: {},
+    });
+    if (response?.error) {
+      throw new Error(response.error);
+    }
+    renderAccountHistory([]);
+    showToast('本地账号记录已清空', 'success', 2200);
+  } catch (err) {
+    showToast(`清空账号记录失败：${err.message}`, 'error');
+  } finally {
+    accountHistoryActionInFlight = false;
+    updateAccountHistoryControls();
+  }
 }
 
 function isDoneStatus(status) {
@@ -1445,7 +1802,7 @@ function initializeManualStepActions() {
     manualBtn.className = 'step-manual-btn';
     manualBtn.dataset.step = String(step);
     manualBtn.title = '跳过此步';
-    manualBtn.setAttribute('aria-label', `跳过步骤 ${step}`);
+    manualBtn.setAttribute('aria-label', `跳过${formatVisibleStepLabel(step)}`);
     manualBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="13 17 18 12 13 7"/><polyline points="6 17 11 12 6 7"/></svg>';
     manualBtn.addEventListener('click', async (event) => {
       event.stopPropagation();
@@ -1552,6 +1909,7 @@ async function restoreState() {
   try {
     const state = await chrome.runtime.sendMessage({ type: 'GET_STATE', source: 'sidepanel' });
     applySettingsState(state);
+    await refreshAccountHistory({ silent: true });
     if (getSelectedEmailGenerator() === 'icloud' && icloudSection?.style.display !== 'none') {
       refreshIcloudAliases({ silent: true }).catch(() => { });
     }
@@ -1882,7 +2240,7 @@ function getCustomVerificationPromptCopy(step) {
     title: `手动处理${verificationLabel}`,
     message: `当前邮箱服务为“自定义邮箱”。请先在页面中手动输入${verificationLabel}，并确认已经进入下一页面后，再点击确认。`,
     alert: {
-      text: `点击确认后会跳过步骤 ${step}。`,
+      text: `点击确认后会跳过${formatVisibleStepLabel(step)}。`,
       tone: 'danger',
     },
   };
@@ -2690,13 +3048,14 @@ function updateMailProviderUI() {
   btnFetchEmail.hidden = useHotmail || useLuckmail || useCustomEmail;
   inputEmail.readOnly = useHotmail || useLuckmail || useGeneratedAlias;
   const uiCopy = useCustomEmail ? getCustomMailProviderUiCopy() : getEmailGeneratorUiCopy();
+  const emailStepLabel = formatVisibleStepLabel(3);
   inputEmail.placeholder = useHotmail
     ? '由 Hotmail 账号池自动分配'
     : (useLuckmail
-      ? '步骤 3 自动购买 LuckMail 邮箱并回填'
-      : (useGeneratedAlias ? '步骤 3 自动生成 2925 邮箱并回填' : uiCopy.placeholder));
+      ? `${emailStepLabel}自动购买 LuckMail 邮箱并回填`
+      : (useGeneratedAlias ? `${emailStepLabel}自动生成 2925 邮箱并回填` : uiCopy.placeholder));
   if (useGmail && useGeneratedAlias) {
-    inputEmail.placeholder = '步骤 3 自动生成 Gmail +tag 邮箱并回填';
+    inputEmail.placeholder = `${emailStepLabel}自动生成 Gmail +tag 邮箱并回填`;
   }
   btnFetchEmail.disabled = useGeneratedAlias || useLuckmail || useCustomEmail || isAutoRunLockedPhase();
   if (!btnFetchEmail.disabled) {
@@ -2706,13 +3065,13 @@ function updateMailProviderUI() {
     autoHintText.textContent = useHotmail
       ? '请先校验并选择一个 Hotmail 账号'
       : (useLuckmail
-        ? '步骤 3 会自动购买 LuckMail 邮箱并用于收码'
+        ? `${emailStepLabel}会自动购买 LuckMail 邮箱并用于收码`
       : (useGeneratedAlias
-        ? '步骤 3 会自动生成邮箱，无需手动获取'
+        ? `${emailStepLabel}会自动生成邮箱，无需手动获取`
         : (useCustomEmail ? '请先填写自定义注册邮箱，成功一轮后会自动清空' : `先自动获取${uiCopy.label}，或手动粘贴邮箱后再继续`)));
   }
   if (autoHintText && useGmail && useGeneratedAlias) {
-    autoHintText.textContent = '请先填写 Gmail 原邮箱，步骤 3 会自动生成 Gmail +tag 地址';
+    autoHintText.textContent = `请先填写 Gmail 原邮箱，${emailStepLabel}会自动生成 Gmail +tag 地址`;
   }
   if (useHotmail) {
     inputEmail.value = getCurrentHotmailEmail();
@@ -2875,13 +3234,13 @@ function updateButtonStates() {
     if (prevStep && !isDoneStatus(prevStatus)) {
       btn.style.display = 'none';
       btn.disabled = true;
-      btn.title = `请先完成步骤 ${prevStep}`;
+      btn.title = `请先完成${formatVisibleStepLabel(prevStep)}`;
       return;
     }
 
     btn.style.display = '';
     btn.disabled = false;
-    btn.title = `跳过步骤 ${step}`;
+    btn.title = `跳过${formatVisibleStepLabel(step)}`;
   });
 
   btnReset.disabled = anyRunning || autoScheduled || isAutoRunPausedPhase() || autoLocked;
@@ -2932,7 +3291,7 @@ function updateStatusDisplay(state) {
   if (isAutoRunWaitingStepPhase()) {
     const runningSteps = getRunningSteps(state);
     displayStatus.textContent = runningSteps.length
-      ? `自动等待步骤 ${runningSteps.join(', ')} 完成后继续${getAutoRunLabel()}`
+      ? `自动等待${formatVisibleStepList(runningSteps)}完成后继续${getAutoRunLabel()}`
       : `自动正在按最新进度准备继续${getAutoRunLabel()}`;
     statusBar.classList.add('running');
     return;
@@ -2942,7 +3301,7 @@ function updateStatusDisplay(state) {
     .map((step) => [String(step), state.stepStatuses?.[step]])
     .find(([, s]) => s === 'running');
   if (running) {
-    displayStatus.textContent = `步骤 ${running[0]} 运行中...`;
+    displayStatus.textContent = `${formatVisibleStepLabel(running[0])}运行中...`;
     statusBar.classList.add('running');
     return;
   }
@@ -2957,7 +3316,7 @@ function updateStatusDisplay(state) {
     .map((step) => [String(step), state.stepStatuses?.[step]])
     .find(([, s]) => s === 'failed');
   if (failed) {
-    displayStatus.textContent = `步骤 ${failed[0]} 失败`;
+    displayStatus.textContent = `${formatVisibleStepLabel(failed[0])}失败`;
     statusBar.classList.add('failed');
     return;
   }
@@ -2966,7 +3325,7 @@ function updateStatusDisplay(state) {
     .map((step) => [String(step), state.stepStatuses?.[step]])
     .find(([, s]) => s === 'stopped');
   if (stopped) {
-    displayStatus.textContent = `步骤 ${stopped[0]} 已停止`;
+    displayStatus.textContent = `${formatVisibleStepLabel(stopped[0])}已停止`;
     statusBar.classList.add('stopped');
     return;
   }
@@ -2980,8 +3339,8 @@ function updateStatusDisplay(state) {
     statusBar.classList.add('completed');
   } else if (lastCompleted) {
     displayStatus.textContent = (state.stepStatuses[lastCompleted] === 'manual_completed' || state.stepStatuses[lastCompleted] === 'skipped')
-      ? `步骤 ${lastCompleted} 已跳过`
-      : `步骤 ${lastCompleted} 已完成`;
+      ? `${formatVisibleStepLabel(lastCompleted)}已跳过`
+      : `${formatVisibleStepLabel(lastCompleted)}已完成`;
   } else {
     displayStatus.textContent = '就绪';
   }
@@ -2998,11 +3357,12 @@ function appendLog(entry) {
 
   const stepMatch = entry.message.match(/(?:Step\s+(\d+)|步骤\s*(\d+))/);
   const stepNum = stepMatch ? (stepMatch[1] || stepMatch[2]) : null;
+  const visibleStepNum = stepNum ? getVisibleStepNumber(stepNum) : null;
 
   let html = `<span class="log-time">${time}</span> `;
   html += `<span class="log-level log-level-${entry.level}">${levelLabel}</span> `;
   if (stepNum) {
-    html += `<span class="log-step-tag step-${stepNum}">步${stepNum}</span>`;
+    html += `<span class="log-step-tag step-${stepNum}">步${visibleStepNum || stepNum}</span>`;
   }
   html += `<span class="log-msg">${escapeHtml(entry.message)}</span>`;
 
@@ -3652,7 +4012,7 @@ async function handleSkipStep(step) {
     throw new Error(response.error);
   }
 
-  showToast(`步骤 ${step} 已跳过`, 'success', 2200);
+  showToast(`${formatVisibleStepLabel(step)}已跳过`, 'success', 2200);
 }
 
 // ============================================================
@@ -3663,7 +4023,7 @@ document.querySelectorAll('.step-btn').forEach(btn => {
   btn.addEventListener('click', async () => {
     try {
       const step = Number(btn.dataset.step);
-      if (!(await maybeTakeoverAutoRun(`执行步骤 ${step}`))) {
+      if (!(await maybeTakeoverAutoRun(`执行${formatVisibleStepLabel(step)}`))) {
         return;
       }
       if (step === 3) {
@@ -4044,6 +4404,22 @@ btnToggleVpsPassword.addEventListener('click', () => {
   syncVpsPasswordToggleLabel();
 });
 
+accountHistoryList?.addEventListener('click', (event) => {
+  const toggleButton = event.target.closest('.account-history-password-toggle');
+  if (!toggleButton) return;
+
+  const entryKey = String(toggleButton.dataset.entryKey || '').trim();
+  if (!entryKey) return;
+
+  if (revealedAccountHistoryPasswords.has(entryKey)) {
+    revealedAccountHistoryPasswords.delete(entryKey);
+  } else {
+    revealedAccountHistoryPasswords.add(entryKey);
+  }
+
+  renderAccountHistory(accountHistoryEntries);
+});
+
 btnMailLogin?.addEventListener('click', async () => {
   const config = getMailProviderLoginConfig();
   const loginUrl = getMailProviderLoginUrl();
@@ -4142,6 +4518,29 @@ btnImportSettings?.addEventListener('click', async () => {
 inputImportSettingsFile?.addEventListener('change', async () => {
   const file = inputImportSettingsFile.files?.[0] || null;
   await importSettingsFromFile(file);
+});
+
+inputAccountHistorySearch?.addEventListener('input', () => {
+  accountHistorySearchTerm = inputAccountHistorySearch.value || '';
+  renderAccountHistory();
+});
+
+selectAccountHistoryFilter?.addEventListener('change', () => {
+  accountHistoryFilterMode = String(selectAccountHistoryFilter.value || 'all').trim() || 'all';
+  renderAccountHistory();
+});
+
+btnAccountHistoryRefresh?.addEventListener('click', async () => {
+  await refreshAccountHistory({ throwOnError: true });
+  showToast('账号记录已刷新', 'success', 1600);
+});
+
+btnAccountHistoryExport?.addEventListener('click', async () => {
+  await exportAccountHistoryFile();
+});
+
+btnAccountHistoryClear?.addEventListener('click', async () => {
+  await clearAccountHistory();
 });
 
 autoStartModal?.addEventListener('click', (event) => {
@@ -4775,6 +5174,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     case 'STEP_STATUS_CHANGED': {
       const { step, status } = message.payload;
       updateStepUI(step, status);
+      queueAccountHistoryRefresh({ silent: true });
       chrome.runtime.sendMessage({ type: 'GET_STATE', source: 'sidepanel' }).then(state => {
         syncLatestState(state);
         syncAutoRunState(state);
@@ -4931,6 +5331,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.payload.autoStepDelaySeconds !== undefined) {
         inputAutoStepDelaySeconds.value = formatAutoStepDelayInputValue(message.payload.autoStepDelaySeconds);
       }
+      queueAccountHistoryRefresh({ silent: true, delayMs: 120 });
       break;
     }
 
@@ -5017,6 +5418,8 @@ document.addEventListener('keydown', (event) => {
 initializeManualStepActions();
 initTheme();
 initHotmailListExpandedState();
+renderAccountHistory([]);
+updateAccountHistoryControls();
 updateSaveButtonState();
 updateConfigMenuControls();
 setLocalCpaStep9Mode(DEFAULT_LOCAL_CPA_STEP9_MODE);

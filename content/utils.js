@@ -1,6 +1,15 @@
 // content/utils.js — Shared utilities for all content scripts
 
 const getActivationStrategy = self.MultiPageActivationUtils?.getActivationStrategy;
+const EXTENSION_API = (() => {
+  if (typeof globalThis.browser !== 'undefined' && globalThis.browser?.runtime) {
+    return globalThis.browser;
+  }
+  if (typeof globalThis.chrome !== 'undefined' && globalThis.chrome?.runtime) {
+    return globalThis.chrome;
+  }
+  return null;
+})();
 
 const SCRIPT_SOURCE = (() => {
   if (window.__MULTIPAGE_SOURCE) return window.__MULTIPAGE_SOURCE;
@@ -21,10 +30,113 @@ const LOG_PREFIX = `[MultiPage:${SCRIPT_SOURCE}]`;
 const STOP_ERROR_MESSAGE = '流程已被用户停止。';
 let flowStopped = false;
 
+function getExtensionRuntime() {
+  return EXTENSION_API?.runtime || null;
+}
+
+function sendRuntimeMessage(message) {
+  const runtime = getExtensionRuntime();
+  if (!runtime?.sendMessage) {
+    return Promise.resolve(undefined);
+  }
+  return Promise.resolve(runtime.sendMessage(message));
+}
+
+function createInputEventCompat(type, options = {}) {
+  const eventOptions = {
+    bubbles: options.bubbles !== false,
+    cancelable: Boolean(options.cancelable),
+    composed: Boolean(options.composed),
+  };
+
+  try {
+    if (typeof InputEvent === 'function') {
+      return new InputEvent(type, {
+        ...eventOptions,
+        data: options.data,
+        inputType: options.inputType,
+      });
+    }
+  } catch {}
+
+  const event = new Event(type, eventOptions);
+  if (Object.prototype.hasOwnProperty.call(options, 'data')) {
+    try {
+      Object.defineProperty(event, 'data', { configurable: true, value: options.data });
+    } catch {}
+  }
+  if (Object.prototype.hasOwnProperty.call(options, 'inputType')) {
+    try {
+      Object.defineProperty(event, 'inputType', { configurable: true, value: options.inputType });
+    } catch {}
+  }
+  return event;
+}
+
+function createKeyboardEventCompat(type, options = {}) {
+  const eventOptions = {
+    bubbles: options.bubbles !== false,
+    cancelable: Boolean(options.cancelable),
+    composed: Boolean(options.composed),
+    key: options.key,
+    code: options.code,
+  };
+
+  try {
+    if (typeof KeyboardEvent === 'function') {
+      return new KeyboardEvent(type, eventOptions);
+    }
+  } catch {}
+
+  const event = new Event(type, eventOptions);
+  for (const [key, value] of Object.entries({ key: options.key, code: options.code })) {
+    if (typeof value === 'undefined') continue;
+    try {
+      Object.defineProperty(event, key, { configurable: true, value });
+    } catch {}
+  }
+  return event;
+}
+
+function createPointerLikeEventCompat(type, options = {}) {
+  const eventOptions = {
+    bubbles: options.bubbles !== false,
+    cancelable: Boolean(options.cancelable ?? true),
+    composed: Boolean(options.composed),
+    view: window,
+    clientX: Number(options.clientX) || 0,
+    clientY: Number(options.clientY) || 0,
+  };
+
+  try {
+    if (type.startsWith('pointer') && typeof PointerEvent === 'function') {
+      return new PointerEvent(type, eventOptions);
+    }
+  } catch {}
+
+  try {
+    if (typeof MouseEvent === 'function') {
+      return new MouseEvent(type, eventOptions);
+    }
+  } catch {}
+
+  const event = new Event(type, eventOptions);
+  for (const [key, value] of Object.entries({
+    clientX: eventOptions.clientX,
+    clientY: eventOptions.clientY,
+    view: window,
+  })) {
+    try {
+      Object.defineProperty(event, key, { configurable: true, value });
+    } catch {}
+  }
+  return event;
+}
+
 if (!window.__MULTIPAGE_UTILS_LISTENER_READY__) {
   window.__MULTIPAGE_UTILS_LISTENER_READY__ = true;
 
-  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  getExtensionRuntime()?.onMessage?.addListener((message, sender, sendResponse) => {
     if (message.type === 'STOP_FLOW') {
       flowStopped = true;
       console.warn(LOG_PREFIX, STOP_ERROR_MESSAGE);
@@ -220,8 +332,21 @@ function fillInput(el, value) {
     window.HTMLInputElement.prototype,
     'value'
   ).set;
+  el.focus?.();
+  try {
+    el.dispatchEvent(createInputEventCompat('beforeinput', {
+      bubbles: true,
+      cancelable: true,
+      data: value,
+      inputType: 'insertReplacementText',
+    }));
+  } catch {}
   nativeInputValueSetter.call(el, value);
-  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(createInputEventCompat('input', {
+    bubbles: true,
+    data: value,
+    inputType: 'insertReplacementText',
+  }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   console.log(LOG_PREFIX, `已填写输入框 ${el.name || el.id || el.type}: ${value}`);
   log(`已填写输入框 [${el.name || el.id || el.type || '未知'}]`);
@@ -246,7 +371,7 @@ function fillSelect(el, value) {
  * @param {string} level - 'info' | 'ok' | 'warn' | 'error'
  */
 function log(message, level = 'info') {
-  chrome.runtime.sendMessage({
+  sendRuntimeMessage({
     type: 'LOG',
     source: SCRIPT_SOURCE,
     step: null,
@@ -267,7 +392,7 @@ function reportReady() {
     payload: {},
     error: null,
   };
-  Promise.resolve(chrome.runtime.sendMessage(message))
+  sendRuntimeMessage(message)
     .then((response) => {
       console.log(LOG_PREFIX, 'CONTENT_SCRIPT_READY sent successfully', { response, url: location.href });
     })
@@ -291,7 +416,7 @@ function reportComplete(step, data = {}) {
     payload: data,
     error: null,
   };
-  return Promise.resolve(chrome.runtime.sendMessage(message))
+  return sendRuntimeMessage(message)
     .then((response) => {
       console.log(LOG_PREFIX, `STEP_COMPLETE sent successfully for step ${step}`, {
         response,
@@ -322,7 +447,7 @@ function reportError(step, errorMessage) {
     payload: {},
     error: errorMessage,
   };
-  Promise.resolve(chrome.runtime.sendMessage(message))
+  sendRuntimeMessage(message)
     .then((response) => {
       console.log(LOG_PREFIX, `STEP_ERROR sent successfully for step ${step}`, {
         response,

@@ -30,7 +30,7 @@ async function fetchDuckEmail(payload = {}) {
     15000
   );
 
-  const GENERATE_BUTTON_PATTERN = /generate\s+private\s+duck\s+address|new\s+private\s+duck\s+address|generate\s+new|new\s+address|生成.*duck.*地址|生成.*私有.*地址|生成.*地址|新.*地址/i;
+  const GENERATE_BUTTON_PATTERN = /generate\s+private\s+duck\s+address|new\s+private\s+duck\s+address|generate\s+new|new\s+address|生成.*duck.*地址|生成.*私有.*地址|生成.*地址|新.*地址|duck.*(?:プライベート|個人).*(?:アドレス|メール)|新しい.*(?:アドレス|メール)|jana.*alamat.*duck|alamat.*baharu/i;
 
   const getAddressInput = () => document.querySelector('input.AutofillSettingsPanel__PrivateDuckAddressValue');
   const getGeneratorButton = () => {

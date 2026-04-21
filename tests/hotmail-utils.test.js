@@ -181,6 +181,10 @@ test('shouldClearHotmailCurrentSelection returns true only when account becomes 
 test('extractVerificationCode returns first six-digit code from multilingual mail text', () => {
   assert.equal(extractVerificationCode('你的 ChatGPT 验证码为 370794，请勿泄露。'), '370794');
   assert.equal(extractVerificationCode('Your verification code is 654321.'), '654321');
+  assert.equal(extractVerificationCode('Your temporary ChatGPT login code is 960847.'), '960847');
+  assert.equal(extractVerificationCode('510888 is your temporary ChatGPT verification code.'), '510888');
+  assert.equal(extractVerificationCode('認証コードは 321654 です。'), '321654');
+  assert.equal(extractVerificationCode('Kod pengesahan anda ialah 246810.'), '246810');
   assert.equal(extractVerificationCode('No code here'), null);
 });
 
@@ -201,6 +205,15 @@ test('extractVerificationCodeFromMessage reads code from the latest message subj
       from: { emailAddress: { address: 'noreply@openai.com' } },
     }),
     '654321'
+  );
+
+  assert.equal(
+    extractVerificationCodeFromMessage({
+      subject: '認証コード 321654',
+      bodyPreview: 'OpenAI mail',
+      from: { emailAddress: { address: 'noreply@openai.com' } },
+    }),
+    '321654'
   );
 });
 

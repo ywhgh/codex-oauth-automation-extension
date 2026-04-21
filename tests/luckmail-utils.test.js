@@ -68,6 +68,10 @@ test('normalizeLuckmailTokenCode and normalizeLuckmailTokenMail extract verifica
 
   assert.equal(normalizedMail.verification_code, '654321');
   assert.equal(extractLuckmailVerificationCode('你的验证码为 778899'), '778899');
+  assert.equal(extractLuckmailVerificationCode('Your temporary ChatGPT login code is 960847.'), '960847');
+  assert.equal(extractLuckmailVerificationCode('510888 is your temporary ChatGPT verification code.'), '510888');
+  assert.equal(extractLuckmailVerificationCode('認証コードは 321654 です。'), '321654');
+  assert.equal(extractLuckmailVerificationCode('Kod pengesahan anda ialah 246810.'), '246810');
 });
 
 test('normalizeLuckmailProjectName and isLuckmailPurchaseForProject match openai case-insensitively', () => {

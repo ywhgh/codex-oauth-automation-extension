@@ -12,6 +12,15 @@ const isTopFrame = window === window.top;
 
 console.log(QQ_MAIL_PREFIX, 'Content script loaded on', location.href, 'frame:', isTopFrame ? 'top' : 'child');
 
+function clickElement(element) {
+  if (!element) return;
+  if (typeof simulateClick === 'function') {
+    simulateClick(element);
+  } else {
+    element.click();
+  }
+}
+
 // ============================================================
 // Message Handler
 // ============================================================
@@ -48,6 +57,55 @@ function getCurrentMailIds() {
     ids.add(item.getAttribute('data-mailid'));
   });
   return ids;
+}
+
+function findInboxEntry() {
+  const selectors = [
+    'a[href*="inbox" i]',
+    '[class*="folder-item"][class*="inbox" i]',
+    '[title="收件箱"]',
+    '[aria-label*="收件箱"]',
+    '[title*="Inbox" i]',
+    '[aria-label*="Inbox" i]',
+  ];
+
+  for (const selector of selectors) {
+    const candidate = document.querySelector(selector);
+    if (candidate) return candidate;
+  }
+
+  return Array.from(document.querySelectorAll('a, button, [role="button"], [role="link"], span, div'))
+    .find((element) => /收件箱|inbox/i.test((element.textContent || element.getAttribute('title') || '').trim())) || null;
+}
+
+async function waitForMailListReady(timeoutMs = 5000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (document.querySelectorAll('.mail-list-page-item[data-mailid]').length > 0) return true;
+    await sleep(250);
+  }
+  return false;
+}
+
+async function returnToInboxAfterReading() {
+  const inboxEntry = findInboxEntry();
+  if (inboxEntry) {
+    clickElement(inboxEntry);
+  } else if (window.history.length > 1) {
+    window.history.back();
+  }
+
+  await waitForMailListReady(5000);
+}
+
+async function openMailItemAndGetText(item) {
+  clickElement(item);
+  await sleep(1200);
+  try {
+    return document.body?.innerText || document.body?.textContent || '';
+  } finally {
+    await returnToInboxAfterReading();
+  }
 }
 
 // ============================================================
@@ -113,6 +171,18 @@ async function handlePollEmail(step, payload) {
           log(`步骤 ${step}：已找到验证码：${code}（来源：${source}，主题：${subject.slice(0, 40)}）`, 'ok');
           return { ok: true, code, emailTimestamp: Date.now(), mailId };
         }
+
+        const openedText = await openMailItemAndGetText(item);
+        const bodyCode = extractVerificationCode(openedText);
+        if (bodyCode) {
+          if (excludedCodeSet.has(bodyCode)) {
+            log(`步骤 ${step}：跳过排除的验证码：${bodyCode}`, 'info');
+            continue;
+          }
+          const source = useFallback && existingMailIds.has(mailId) ? '回退首封匹配邮件正文' : '新邮件正文';
+          log(`步骤 ${step}：已在 QQ 邮件正文中找到验证码：${bodyCode}（来源：${source}，主题：${subject.slice(0, 40)}）`, 'ok');
+          return { ok: true, code: bodyCode, emailTimestamp: Date.now(), mailId };
+        }
       }
     }
 
@@ -150,7 +220,7 @@ async function refreshInbox() {
   // Strategy 2: Click inbox in sidebar to reload list
   const sidebarInbox = document.querySelector('a[href*="inbox"], [class*="folder-item"][class*="inbox"], [title="收件箱"]');
   if (sidebarInbox) {
-    simulateClick(sidebarInbox);
+    clickElement(sidebarInbox);
     console.log(QQ_MAIL_PREFIX, 'Clicked sidebar inbox');
     await sleep(500);
     return;
@@ -170,16 +240,20 @@ async function refreshInbox() {
 // ============================================================
 
 function extractVerificationCode(text) {
-  // Pattern 1: Chinese format "代码为 370794" or "验证码...370794"
-  const matchCn = text.match(/(?:代码为|验证码[^0-9]*?)[\s：:]*(\d{6})/);
-  if (matchCn) return matchCn[1];
-
-  // Pattern 2: English format "code is 370794" or "code: 370794"
-  const matchEn = text.match(/code[:\s]+is[:\s]+(\d{6})|code[:\s]+(\d{6})/i);
-  if (matchEn) return matchEn[1] || matchEn[2];
+  const source = String(text || '');
+  const contextualPatterns = [
+    /(?:验证码|校验码|代码|登录码|安全码)[^0-9]{0,32}(\d{6})/i,
+    /(?:認証コード|確認コード|ログインコード|セキュリティコード|ワンタイムコード|kod\s+(?:pengesahan|keselamatan|log\s*masuk|sekali\s+guna))[^0-9]{0,32}(\d{6})/i,
+    /(?:your\s+)?(?:temporary\s+)?(?:chatgpt\s+|openai\s+)?(?:login\s+|verification\s+|security\s+|one[-\s]*time\s+)?(?:code|passcode)(?:\s+is|[\s:：])?[^0-9]{0,32}(\d{6})/i,
+    /\b(\d{6})\b[^A-Za-z0-9]{0,32}(?:is\s+)?(?:your\s+)?(?:temporary\s+)?(?:chatgpt\s+|openai\s+)?(?:login\s+|verification\s+|security\s+|one[-\s]*time\s+)?(?:code|passcode)/i,
+  ];
+  for (const pattern of contextualPatterns) {
+    const match = source.match(pattern);
+    if (match) return match[1];
+  }
 
   // Pattern 3: standalone 6-digit number (first occurrence)
-  const match6 = text.match(/\b(\d{6})\b/);
+  const match6 = source.match(/\b(\d{6})\b/);
   if (match6) return match6[1];
 
   return null;

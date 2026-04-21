@@ -137,7 +137,9 @@ const DEFAULT_LUCKMAIL_PROJECT_CODE = 'openai';
 const DISPLAY_TIMEZONE = 'Asia/Shanghai';
 const MICROSOFT_TOKEN_DNR_RULE_ID = 1001;
 const PERSISTENT_ALIAS_STATE_KEYS = ['manualAliasUsage', 'preservedAliases'];
-
+const ACCOUNT_HISTORY_STORAGE_KEY = 'accountHistory';
+const ACCOUNT_HISTORY_MAX_ITEMS = 500;
+const VISIBLE_AUTOMATION_STEPS = [1, 3, 4, 5, 6, 7, 8, 9];
 initializeSessionStorageAccess();
 setupDeclarativeNetRequestRules();
 
@@ -222,6 +224,7 @@ const DEFAULT_STATE = {
   email: null, // 运行时邮箱，由程序自动获取并写入，不能手动预填。
   password: null, // 运行时实际密码，由 customPassword 或程序自动生成后写入。
   accounts: [], // 已生成账号记录：{ email, password, createdAt }。
+  currentAccountRecordId: null, // 当前流程关联的本地账号记录 ID。
   manualAliasUsage: {},
   preservedAliases: {},
   lastEmailTimestamp: null, // 最近一次获取到邮箱数据的运行时时间戳。
@@ -834,13 +837,227 @@ async function setState(updates) {
     }
   }
 }
-
 async function setPersistentSettings(updates) {
   const persistedUpdates = buildPersistentSettingsPayload(updates);
 
   if (Object.keys(persistedUpdates).length > 0) {
     await chrome.storage.local.set(persistedUpdates);
   }
+}
+
+function getVisibleAutomationStepNumber(step) {
+  const numericStep = Math.floor(Number(step));
+  if (!Number.isFinite(numericStep)) return null;
+  const index = VISIBLE_AUTOMATION_STEPS.indexOf(numericStep);
+  return index >= 0 ? index + 1 : numericStep;
+}
+
+function sanitizeAccountHistoryText(value, maxLength = 1000) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
+}
+
+function createAccountHistoryId() {
+  return `acct_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function normalizeAccountHistoryEntry(entry = {}) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+
+  const normalizeIsoTime = (value, fallback = null) => {
+    if (!value) return fallback;
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? fallback : date.toISOString();
+  };
+
+  const normalizeStep = (value) => {
+    const numeric = Math.floor(Number(value));
+    return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+  };
+
+  const status = ['running', 'success', 'failed', 'stopped'].includes(entry.status)
+    ? entry.status
+    : 'running';
+  const createdAt = normalizeIsoTime(entry.createdAt, new Date().toISOString());
+  const updatedAt = normalizeIsoTime(entry.updatedAt, createdAt);
+  const finishedAt = normalizeIsoTime(entry.finishedAt, null);
+  const failedStep = normalizeStep(entry.failedStep);
+  const successStep = normalizeStep(entry.successStep);
+  const lastStep = normalizeStep(entry.lastStep);
+
+  return {
+    id: String(entry.id || createAccountHistoryId()).trim(),
+    email: String(entry.email || '').trim(),
+    password: String(entry.password || ''),
+    status,
+    panelMode: String(entry.panelMode || '').trim(),
+    mailProvider: String(entry.mailProvider || '').trim(),
+    autoRunCurrentRun: Math.max(0, Math.floor(Number(entry.autoRunCurrentRun) || 0)),
+    autoRunAttemptRun: Math.max(0, Math.floor(Number(entry.autoRunAttemptRun) || 0)),
+    createdAt,
+    updatedAt,
+    finishedAt,
+    errorMessage: sanitizeAccountHistoryText(entry.errorMessage || ''),
+    oauthUrl: String(entry.oauthUrl || '').trim(),
+    localhostUrl: String(entry.localhostUrl || '').trim(),
+    failedStep,
+    failedVisibleStep: normalizeStep(entry.failedVisibleStep) || (failedStep ? getVisibleAutomationStepNumber(failedStep) : null),
+    successStep,
+    successVisibleStep: normalizeStep(entry.successVisibleStep) || (successStep ? getVisibleAutomationStepNumber(successStep) : null),
+    lastStep,
+    lastVisibleStep: normalizeStep(entry.lastVisibleStep) || (lastStep ? getVisibleAutomationStepNumber(lastStep) : null),
+  };
+}
+
+async function getAccountHistoryEntries() {
+  const stored = await chrome.storage.local.get(ACCOUNT_HISTORY_STORAGE_KEY);
+  const entries = Array.isArray(stored?.[ACCOUNT_HISTORY_STORAGE_KEY]) ? stored[ACCOUNT_HISTORY_STORAGE_KEY] : [];
+  return entries
+    .map((entry) => normalizeAccountHistoryEntry(entry))
+    .filter(Boolean)
+    .slice(0, ACCOUNT_HISTORY_MAX_ITEMS);
+}
+
+async function setAccountHistoryEntries(entries = []) {
+  const normalized = entries
+    .map((entry) => normalizeAccountHistoryEntry(entry))
+    .filter(Boolean)
+    .slice(0, ACCOUNT_HISTORY_MAX_ITEMS);
+  await chrome.storage.local.set({ [ACCOUNT_HISTORY_STORAGE_KEY]: normalized });
+  return normalized;
+}
+
+async function appendAccountHistoryEntry(entry) {
+  const normalizedEntry = normalizeAccountHistoryEntry(entry);
+  const entries = await getAccountHistoryEntries();
+  await setAccountHistoryEntries([normalizedEntry, ...entries]);
+  return normalizedEntry;
+}
+
+async function patchAccountHistoryEntry(recordId, patch = {}) {
+  const targetId = String(recordId || '').trim();
+  if (!targetId) return null;
+
+  const entries = await getAccountHistoryEntries();
+  let updatedEntry = null;
+  const nextEntries = entries.map((entry) => {
+    if (entry.id !== targetId) return entry;
+    updatedEntry = normalizeAccountHistoryEntry({
+      ...entry,
+      ...patch,
+      id: entry.id,
+      updatedAt: patch.updatedAt || new Date().toISOString(),
+    });
+    return updatedEntry;
+  });
+
+  if (!updatedEntry) {
+    return null;
+  }
+
+  await setAccountHistoryEntries(nextEntries);
+  return updatedEntry;
+}
+
+function buildAccountHistorySnapshot(state, details = {}) {
+  const lastStep = Number.isFinite(Number(details.lastStep))
+    ? Math.floor(Number(details.lastStep))
+    : null;
+  return {
+    email: String(details.email ?? state.email ?? '').trim(),
+    password: String(details.password ?? state.password ?? state.customPassword ?? ''),
+    panelMode: String(details.panelMode ?? state.panelMode ?? '').trim(),
+    mailProvider: String(details.mailProvider ?? state.mailProvider ?? '').trim(),
+    autoRunCurrentRun: Math.max(0, Math.floor(Number(details.autoRunCurrentRun ?? state.autoRunCurrentRun) || 0)),
+    autoRunAttemptRun: Math.max(0, Math.floor(Number(details.autoRunAttemptRun ?? state.autoRunAttemptRun) || 0)),
+    oauthUrl: String(details.oauthUrl ?? state.oauthUrl ?? '').trim(),
+    localhostUrl: String(details.localhostUrl ?? state.localhostUrl ?? '').trim(),
+    lastStep,
+    lastVisibleStep: lastStep ? getVisibleAutomationStepNumber(lastStep) : null,
+  };
+}
+
+async function beginCurrentAccountRecord(details = {}) {
+  const state = await getState();
+  const snapshot = buildAccountHistorySnapshot(state, { ...details, lastStep: 3 });
+  if (!snapshot.email && !snapshot.password) {
+    return null;
+  }
+
+  const now = new Date().toISOString();
+  const currentRecordId = String(state.currentAccountRecordId || '').trim();
+  if (currentRecordId) {
+    const updated = await patchAccountHistoryEntry(currentRecordId, {
+      ...snapshot,
+      status: 'running',
+      errorMessage: '',
+      finishedAt: null,
+      failedStep: null,
+      failedVisibleStep: null,
+      successStep: null,
+      successVisibleStep: null,
+      updatedAt: now,
+    });
+    if (updated) return updated;
+  }
+
+  const created = await appendAccountHistoryEntry({
+    ...snapshot,
+    status: 'running',
+    createdAt: now,
+    updatedAt: now,
+    finishedAt: null,
+    errorMessage: '',
+  });
+  await setState({ currentAccountRecordId: created.id });
+  return created;
+}
+
+async function finalizeCurrentAccountRecord(status, details = {}) {
+  const normalizedStatus = ['success', 'failed', 'stopped'].includes(status) ? status : 'failed';
+  const state = await getState();
+  const snapshot = buildAccountHistorySnapshot(state, {
+    ...details,
+    lastStep: details.lastStep ?? details.step ?? null,
+  });
+  if (!snapshot.email && !snapshot.password) {
+    if (state.currentAccountRecordId) {
+      await setState({ currentAccountRecordId: null });
+    }
+    return null;
+  }
+
+  const now = new Date().toISOString();
+  const finalStep = Number.isFinite(Number(details.step)) ? Math.floor(Number(details.step)) : (normalizedStatus === 'success' ? 9 : null);
+  const finalVisibleStep = finalStep ? getVisibleAutomationStepNumber(finalStep) : null;
+  const patch = {
+    ...snapshot,
+    status: normalizedStatus,
+    updatedAt: now,
+    finishedAt: now,
+    errorMessage: normalizedStatus === 'failed' ? sanitizeAccountHistoryText(details.errorMessage || details.error || '') : '',
+    failedStep: normalizedStatus === 'failed' ? finalStep : null,
+    failedVisibleStep: normalizedStatus === 'failed' ? finalVisibleStep : null,
+    successStep: normalizedStatus === 'success' ? (finalStep || 9) : null,
+    successVisibleStep: normalizedStatus === 'success' ? (finalVisibleStep || getVisibleAutomationStepNumber(9)) : null,
+  };
+
+  const currentRecordId = String(state.currentAccountRecordId || '').trim();
+  let result = null;
+  if (currentRecordId) {
+    result = await patchAccountHistoryEntry(currentRecordId, patch);
+  }
+  if (!result) {
+    result = await appendAccountHistoryEntry({
+      ...patch,
+      createdAt: now,
+    });
+  }
+
+  if (currentRecordId) {
+    await setState({ currentAccountRecordId: null });
+  }
+  return result;
 }
 
 function buildSettingsExportFilename(date = new Date()) {
@@ -3983,6 +4200,11 @@ function isVerificationMailPollingError(error) {
   return /未在 .*邮箱中找到新的匹配邮件|未在 Hotmail 收件箱中找到新的匹配验证码|邮箱轮询结束，但未获取到验证码|无法获取新的(?:注册|登录)验证码|页面未能重新就绪|页面通信异常|did not respond in \d+s/i.test(message);
 }
 
+function isStep5PostSubmitIndeterminateError(error) {
+  const message = getErrorMessage(error);
+  return /提交后未进入下一阶段|生日是否真正被页面接受|已进入\s*chatgpt\s*(?:使用场景页|入门页)|使用场景页|入门页|onboarding/i.test(message);
+}
+
 function getLoginAuthStateLabel(state) {
   switch (state) {
     case 'verification_page':
@@ -4748,6 +4970,12 @@ async function handleMessage(message, sender) {
     case 'STEP_COMPLETE': {
       if (stopRequested) {
         await setStepStatus(message.step, 'stopped');
+        if (typeof finalizeCurrentAccountRecord === 'function') {
+          await finalizeCurrentAccountRecord('stopped', {
+            step: message.step,
+            errorMessage: STOP_ERROR_MESSAGE,
+          });
+        }
         notifyStepError(message.step, STOP_ERROR_MESSAGE);
         return { ok: true };
       }
@@ -4779,10 +5007,22 @@ async function handleMessage(message, sender) {
       if (isStopError(message.error)) {
         await setStepStatus(message.step, 'stopped');
         await addLog(`步骤 ${message.step} 已被用户停止`, 'warn');
+        if (typeof finalizeCurrentAccountRecord === 'function') {
+          await finalizeCurrentAccountRecord('stopped', {
+            step: message.step,
+            errorMessage: message.error,
+          });
+        }
         notifyStepError(message.step, message.error);
       } else {
         await setStepStatus(message.step, 'failed');
         await addLog(`步骤 ${message.step} 失败：${message.error}`, 'error');
+        if (typeof finalizeCurrentAccountRecord === 'function') {
+          await finalizeCurrentAccountRecord('failed', {
+            step: message.step,
+            errorMessage: message.error,
+          });
+        }
         notifyStepError(message.step, message.error);
       }
       return { ok: true };
@@ -4790,6 +5030,15 @@ async function handleMessage(message, sender) {
 
     case 'GET_STATE': {
       return await getState();
+    }
+
+    case 'GET_ACCOUNT_HISTORY': {
+      return { ok: true, entries: await getAccountHistoryEntries() };
+    }
+
+    case 'CLEAR_ACCOUNT_HISTORY': {
+      await setAccountHistoryEntries([]);
+      return { ok: true };
     }
 
     case 'RESET': {
@@ -4974,8 +5223,12 @@ async function handleMessage(message, sender) {
     }
 
     case 'TEST_HOTMAIL_ACCOUNT': {
-      const result = await testHotmailAccountMailAccess(String(message.payload?.accountId || ''));
-      return { ok: true, ...result };
+      try {
+        const result = await testHotmailAccountMailAccess(String(message.payload?.accountId || ''));
+        return { ok: true, ...result };
+      } catch (err) {
+        throw err;
+      }
     }
 
     case 'LIST_LUCKMAIL_PURCHASES': {
@@ -5190,6 +5443,12 @@ async function handleStepData(step, payload) {
       if (shouldUseCustomRegistrationEmail(latestState) && latestState.email) {
         await setEmailStateSilently(null);
       }
+      if (typeof finalizeCurrentAccountRecord === 'function') {
+        await finalizeCurrentAccountRecord('success', {
+          step: 9,
+          localhostUrl: payload.localhostUrl || latestState.localhostUrl || '',
+        });
+      }
       break;
     }
   }
@@ -5250,6 +5509,12 @@ function notifyStepError(step, error) {
 async function completeStepFromBackground(step, payload = {}) {
   if (stopRequested) {
     await setStepStatus(step, 'stopped');
+    if (typeof finalizeCurrentAccountRecord === 'function') {
+      await finalizeCurrentAccountRecord('stopped', {
+        step,
+        errorMessage: STOP_ERROR_MESSAGE,
+      });
+    }
     notifyStepError(step, STOP_ERROR_MESSAGE);
     return;
   }
@@ -5270,11 +5535,22 @@ async function finalizeDeferredStepExecutionError(step, error) {
   if (isStopError(error)) {
     await setStepStatus(step, 'stopped');
     await addLog(`步骤 ${step} 已被用户停止`, 'warn');
+    if (typeof finalizeCurrentAccountRecord === 'function') {
+      await finalizeCurrentAccountRecord('stopped', {
+        step,
+        errorMessage: getErrorMessage(error),
+      });
+    }
     return;
   }
-
   await setStepStatus(step, 'failed');
   await addLog(`步骤 ${step} 失败：${getErrorMessage(error)}`, 'error');
+  if (typeof finalizeCurrentAccountRecord === 'function') {
+    await finalizeCurrentAccountRecord('failed', {
+      step,
+      errorMessage: getErrorMessage(error),
+    });
+  }
 }
 
 async function executeStepViaCompletionSignal(step, timeoutMs = AUTO_RUN_SIGNAL_COMPLETION_TIMEOUT_MS) {
@@ -5439,7 +5715,6 @@ async function executeStep(step, options = {}) {
   // Set flow start time on the visible first step; OAuth refreshes still use the step 1 completion signal internally.
   const firstStep = typeof FIRST_AUTOMATION_STEP !== 'undefined' ? FIRST_AUTOMATION_STEP : 2;
   if ((step === firstStep || step === 1) && !state.flowStartTime) {
-    await setState({ flowStartTime: Date.now() });
   }
 
   try {
@@ -5484,7 +5759,13 @@ async function executeStep(step, options = {}) {
 async function executeStepAndWait(step, delayAfter = 2000) {
   throwIfStopped();
 
-  const delaySeconds = normalizeAutoStepDelaySeconds((await getState()).autoStepDelaySeconds, null);
+  const stateBeforeStep = await getState();
+  if (isStepDoneStatus(stateBeforeStep.stepStatuses?.[step])) {
+    await addLog(`自动运行：步骤 ${step} 已完成，跳过重复执行。`, 'info');
+    return;
+  }
+
+  const delaySeconds = normalizeAutoStepDelaySeconds(stateBeforeStep.autoStepDelaySeconds, null);
   if (delaySeconds > 0) {
     await addLog(
       `自动运行：步骤 ${step} 执行前额外等待 ${delaySeconds} 秒，避免节奏过快。`,
@@ -5713,9 +5994,10 @@ let autoRunActive = false;
 let autoRunCurrentRun = 0;
 let autoRunTotalRuns = 1;
 let autoRunAttemptRun = 0;
-const EMAIL_FETCH_MAX_ATTEMPTS = 5;
-const VERIFICATION_POLL_MAX_ROUNDS = 5;
-const STANDARD_MAIL_VERIFICATION_RESEND_INTERVAL_MS = 25000;
+const EMAIL_FETCH_MAX_ATTEMPTS = 8;
+const VERIFICATION_POLL_MAX_ROUNDS = 6;
+const STANDARD_MAIL_VERIFICATION_RESEND_INTERVAL_MS = 45000;
+const LOGIN_VERIFICATION_EARLY_RESEND_INTERVAL_MS = 25000;
 const AUTO_STEP_DELAYS = {
   1: 2000,
   2: 2000,
@@ -6643,25 +6925,8 @@ async function executeSub2ApiStep1(state) {
   }
 }
 
-// ============================================================
-// Step 1: Cleanup ChatGPT residual session
-// ============================================================
-
-async function executeStep1() {
-  await addLog('步骤 1：正在清理 ChatGPT 登录残留...');
-  const result = await cleanupChatGptResidualSession({
-    stepLabel: '步骤 1',
-    throwOnBrowsingDataError: false,
-  });
-  await completeStepFromBackground(1, result);
-}
-
-// ============================================================
-// Step 2: Open ChatGPT (Background opens chatgpt.com, signup-page.js clicks Register)
-// ============================================================
-
-async function executeStep2(state) {
-  await addLog('步骤 2：正在打开 ChatGPT...');
+async function openChatGptSignupEntry(stepLabel = '步骤 1') {
+  await addLog(`${stepLabel}：正在打开 ChatGPT 并准备注册入口...`);
 
   const tabId = await reuseOrCreateTab(CHATGPT_PAGE_SOURCE, CHATGPT_HOME_URL, {
     reloadIfSameUrl: true,
@@ -6672,7 +6937,7 @@ async function executeStep2(state) {
     injectSource: CHATGPT_PAGE_SOURCE,
     timeoutMs: 45000,
     retryDelayMs: 700,
-    logMessage: '步骤 2：ChatGPT 页面仍在加载，正在等待注册按钮脚本就绪...',
+    logMessage: `${stepLabel}：ChatGPT 页面仍在加载，正在等待注册入口脚本就绪...`,
   });
 
   await sendToContentScript(CHATGPT_PAGE_SOURCE, {
@@ -6684,7 +6949,45 @@ async function executeStep2(state) {
 }
 
 // ============================================================
-// Step 3: Fill Email & Password (via signup-page.js)
+// Step 1: Cleanup ChatGPT residual session and open ChatGPT signup entry
+// ============================================================
+
+async function executeStep1() {
+  await addLog('步骤 1：正在清理 ChatGPT 登录残留...');
+  const result = await cleanupChatGptResidualSession({
+    stepLabel: '步骤 1',
+    throwOnBrowsingDataError: false,
+  });
+
+  await openChatGptSignupEntry('步骤 1');
+  await completeStepFromBackground(1, result);
+
+  const latestState = await getState();
+  if (!isStepDoneStatus(latestState.stepStatuses?.[2])) {
+    await completeStepFromBackground(2, { mergedIntoStep1: true });
+    await addLog('步骤 2：已合并到步骤 1，本轮跳过单独“打开 ChatGPT”。', 'info');
+  }
+}
+
+// ============================================================
+// Step 2: Compatibility shim; real visible Step 2 is handled by old Step 3.
+// ============================================================
+
+async function executeStep2(state) {
+  const latestState = await getState();
+  if (isStepDoneStatus(latestState.stepStatuses?.[1])) {
+    await addLog('步骤 2：打开 ChatGPT 已由步骤 1 完成，跳过重复打开。', 'info');
+    if (!isStepDoneStatus(latestState.stepStatuses?.[2])) {
+      await completeStepFromBackground(2, { mergedIntoStep1: true });
+    }
+    return;
+  }
+
+  await openChatGptSignupEntry('步骤 2');
+}
+
+// ============================================================
+// Step 2 (legacy data-step 3): Submit signup email (via signup-page.js)
 // ============================================================
 
 async function executeStep3(state) {
@@ -6717,10 +7020,11 @@ async function executeStep3(state) {
   const accounts = state.accounts || [];
   accounts.push({ email: resolvedEmail, password, createdAt: new Date().toISOString() });
   await setState({ accounts });
+  if (typeof beginCurrentAccountRecord === 'function') {
+    await beginCurrentAccountRecord({ email: resolvedEmail, password });
+  }
 
-  await addLog(
-    `步骤 3：正在填写邮箱 ${resolvedEmail}，密码为${state.customPassword ? '自定义' : '自动生成'}（${password.length} 位）`
-  );
+  await addLog(`步骤 2：正在输入邮箱并接续密码 ${resolvedEmail}`);
 
   const chatGptTabId = await getTabId(CHATGPT_PAGE_SOURCE);
   if (chatGptTabId) {
@@ -6738,7 +7042,7 @@ async function executeStep3(state) {
           injectSource: CHATGPT_PAGE_SOURCE,
           timeoutMs: 12000,
           retryDelayMs: 500,
-          logMessage: '步骤 3：正在等待 ChatGPT 弹窗脚本就绪，准备填写邮箱...',
+          logMessage: '步骤 2：正在等待 ChatGPT 弹窗脚本就绪，准备填写邮箱...',
         });
 
         await sendTabMessageWithTimeout(chatGptTabId, CHATGPT_PAGE_SOURCE, {
@@ -6748,9 +7052,14 @@ async function executeStep3(state) {
           payload: { email: resolvedEmail, password, phase: 'email' },
         }, 25000);
 
-        await addLog('步骤 3：已在 ChatGPT 弹窗提交邮箱，正在等待密码页...');
+        await addLog('步骤 2：已在 ChatGPT 弹窗提交邮箱，若进入密码页会继续自动提交密码...');
+        await sleepWithStop(500);
+        const latestAfterChatGptSubmit = await getState();
+        if (isStepDoneStatus(latestAfterChatGptSubmit.stepStatuses?.[3])) {
+          return;
+        }
       } catch (err) {
-        await addLog(`步骤 3：ChatGPT 弹窗邮箱提交未完成，继续等待认证页处理：${getErrorMessage(err)}`, 'warn');
+        await addLog(`步骤 2：ChatGPT 弹窗邮箱/密码提交未完成，继续等待认证页处理：${getErrorMessage(err)}`, 'warn');
       }
     }
   }
@@ -6763,7 +7072,7 @@ async function executeStep3(state) {
   }, {
     timeoutMs: 60000,
     retryDelayMs: 700,
-    logMessage: '步骤 3：认证页仍在从 ChatGPT 跳转，正在等待邮箱输入页就绪...',
+    logMessage: '步骤 2：认证页仍在从 ChatGPT 跳转，正在等待邮箱/密码页就绪...',
   });
 }
 
@@ -6882,26 +7191,80 @@ async function confirmCustomVerificationStepBypass(step) {
   await addLog(`步骤 ${step}：已确认手动完成${verificationLabel}验证码输入，当前步骤已跳过。`, 'warn');
 }
 
+const OPENAI_VERIFICATION_SENDER_FILTERS = [
+  'openai',
+  'chatgpt',
+  'noreply',
+  'no-reply',
+  'bounces',
+  'bounce',
+  'verify',
+  'auth',
+  'duckduckgo',
+  'forward',
+];
+const OPENAI_VERIFICATION_SUBJECT_FILTERS = [
+  'verify',
+  'verification',
+  'code',
+  'temporary',
+  'chatgpt',
+  'openai',
+  'confirm',
+  'one-time',
+  'one time',
+  'passcode',
+  'security',
+  '認証',
+  '認証コード',
+  '確認コード',
+  'ログインコード',
+  'ワンタイムコード',
+  'セキュリティコード',
+  'kod pengesahan',
+  'kod log masuk',
+  'kod keselamatan',
+  'kod sekali guna',
+  '验证',
+  '验证码',
+  '校验码',
+  '代码',
+  '临时',
+];
+const OPENAI_LOGIN_SUBJECT_FILTERS = [
+  ...OPENAI_VERIFICATION_SUBJECT_FILTERS,
+  'login',
+  'log in',
+  'sign in',
+  'signin',
+  'ログイン',
+  'log masuk',
+  '登录',
+  '登入',
+];
+
 function getVerificationPollPayload(step, state, overrides = {}) {
+  const defaultMaxAttempts = 5 + Math.floor(Math.random() * 5);
+
   if (step === 4) {
     return {
       filterAfterTimestamp: getHotmailVerificationRequestTimestamp(4, state),
-      senderFilters: ['openai', 'noreply', 'verify', 'auth', 'duckduckgo', 'forward'],
-      subjectFilters: ['verify', 'verification', 'code', '楠岃瘉', 'confirm'],
+      senderFilters: OPENAI_VERIFICATION_SENDER_FILTERS,
+      subjectFilters: OPENAI_VERIFICATION_SUBJECT_FILTERS,
       targetEmail: state.email,
-      maxAttempts: 5,
-      intervalMs: 3000,
+      maxAttempts: defaultMaxAttempts,
+      intervalMs: 5000,
       ...overrides,
     };
   }
 
   return {
     filterAfterTimestamp: getHotmailVerificationRequestTimestamp(7, state),
-    senderFilters: ['openai', 'noreply', 'verify', 'auth', 'chatgpt', 'duckduckgo', 'forward'],
-    subjectFilters: ['verify', 'verification', 'code', '楠岃瘉', 'confirm', 'login'],
+    senderFilters: OPENAI_VERIFICATION_SENDER_FILTERS,
+    subjectFilters: OPENAI_LOGIN_SUBJECT_FILTERS,
     targetEmail: state.email,
-    maxAttempts: 5,
-    intervalMs: 3000,
+    maxAttempts: defaultMaxAttempts,
+    intervalMs: 4000,
     ...overrides,
   };
 }
@@ -6951,11 +7314,13 @@ async function pollFreshVerificationCode(step, state, mail, pollOverrides = {}) 
   const { onResendRequestedAt, ...cleanPollOverrides } = pollOverrides;
 
   if (mail.provider === HOTMAIL_PROVIDER) {
+    const basePollPayload = getVerificationPollPayload(step, state);
     const hotmailPollConfig = getHotmailVerificationPollConfig(step);
     return pollHotmailVerificationCode(step, state, {
-      ...getVerificationPollPayload(step, state),
+      ...basePollPayload,
       ...hotmailPollConfig,
       ...cleanPollOverrides,
+      maxAttempts: cleanPollOverrides.maxAttempts ?? basePollPayload.maxAttempts,
     });
   }
   if (mail.provider === LUCKMAIL_PROVIDER) {
@@ -7007,6 +7372,10 @@ async function pollFreshVerificationCode(step, state, mail, pollOverrides = {}) 
     });
 
     try {
+      const responseTimeoutMs = Math.max(
+        45000,
+        (Math.max(1, Number(payload.maxAttempts) || 5) * Math.max(1, Number(payload.intervalMs) || 3000)) + 20000
+      );
       const result = await sendToMailContentScriptResilient(
         mail,
         {
@@ -7016,7 +7385,7 @@ async function pollFreshVerificationCode(step, state, mail, pollOverrides = {}) 
           payload,
         },
         {
-          timeoutMs: 45000,
+          timeoutMs: responseTimeoutMs,
           maxRecoveryAttempts: 2,
         }
       );
@@ -7103,6 +7472,10 @@ async function pollFreshVerificationCodeWithResendInterval(step, state, mail, po
       }
 
       try {
+        const responseTimeoutMs = Math.max(
+          45000,
+          (Math.max(1, Number(payload.maxAttempts) || 5) * Math.max(1, Number(payload.intervalMs) || 3000)) + 20000
+        );
         const result = await sendToMailContentScriptResilient(
           mail,
           {
@@ -7112,7 +7485,7 @@ async function pollFreshVerificationCodeWithResendInterval(step, state, mail, po
             payload,
           },
           {
-            timeoutMs: 45000,
+            timeoutMs: responseTimeoutMs,
             maxRecoveryAttempts: 2,
           }
         );
@@ -7153,7 +7526,10 @@ async function pollFreshVerificationCodeWithResendInterval(step, state, mail, po
       }
 
       if (round < maxRounds) {
-        await addLog(`步骤 ${step}：已到 25 秒重发间隔，准备重新发送验证码（第 ${round + 1}/${maxRounds} 轮）...`, 'warn');
+        await addLog(
+          `步骤 ${step}：已到 ${Math.ceil(resendIntervalMs / 1000)} 秒重发间隔，准备重新发送验证码（第 ${round + 1}/${maxRounds} 轮）...`,
+          'warn'
+        );
       }
       break;
     }
@@ -7246,6 +7622,7 @@ async function resolveVerificationStep(step, state, mail, options = {}) {
       filterAfterTimestamp: nextFilterAfterTimestamp ?? undefined,
       resendIntervalMs,
       lastResendAt,
+      maxRounds: options.maxRounds,
       onResendRequestedAt: updateFilterAfterTimestampForStep7,
     });
     lastResendAt = Number(result?.lastResendAt) || lastResendAt;
@@ -7304,7 +7681,7 @@ async function executeStep4(state) {
 
   await chrome.tabs.update(signupTabId, { active: true });
   throwIfStopped();
-  await addLog('步骤 4：正在确认注册验证码页面是否就绪，必要时自动恢复密码页超时报错...');
+  await addLog('步骤 4：正在确认注册验证码页面是否就绪，若出现密码框会自动补密码并恢复...');
   const prepareResult = await sendToContentScriptResilient(
     'signup-page',
     {
@@ -7359,9 +7736,13 @@ async function executeStep4(state) {
     }
   }
 
+  const signupCodeFilterAfter = state.signupVerificationRequestedAt
+    ? Math.max(0, Number(state.signupVerificationRequestedAt) - 120000)
+    : Math.max(0, stepStartedAt - 120000);
+
   await resolveVerificationStep(4, state, mail, {
-    filterAfterTimestamp: mail.provider === HOTMAIL_PROVIDER ? undefined : stepStartedAt,
-    requestFreshCodeFirst: mail.provider === HOTMAIL_PROVIDER ? false : true,
+    filterAfterTimestamp: mail.provider === HOTMAIL_PROVIDER ? undefined : signupCodeFilterAfter,
+    requestFreshCodeFirst: false,
     resendIntervalMs: mail.provider === HOTMAIL_PROVIDER ? 0 : STANDARD_MAIL_VERIFICATION_RESEND_INTERVAL_MS,
   });
   return;
@@ -7397,13 +7778,20 @@ async function handleChatGptOnboardingOnTab(tabId) {
           el?.getAttribute?.('aria-label'),
           el?.getAttribute?.('title'),
         ].filter(Boolean).join(' '));
+        const isEnabled = (el) => Boolean(el)
+          && !el.disabled
+          && el.getAttribute?.('aria-disabled') !== 'true'
+          && el.getAttribute?.('disabled') == null;
         const candidates = Array.from(document.querySelectorAll(
           'button, [role="button"], a, [role="link"], input[type="button"], input[type="submit"]'
         )).filter(isVisible);
         const pageText = normalize(document.body?.innerText || document.body?.textContent || '');
-        const isOnboarding = /what\s+brings\s+you\s+to\s+chatgpt|we[’']ll\s+use\s+this\s+information/i.test(pageText)
-          || /school\s+work\s+personal\s+tasks\s+fun\s+and\s+entertainment/i.test(pageText)
-          || /是什么促使你使用\s*ChatGPT|我们会利用这些信息|我们将使用这些信息|学校\s+工作\s+个人任务\s+乐趣和娱乐|个人任务\s+乐趣和娱乐/i.test(pageText);
+        const onboardingTitlePattern = /what\s+brings\s+you\s+to\s+chatgpt|what\s+brings\s+you\s+here|what\s+will\s+you\s+use\s+chatgpt\s+for|how\s+do\s+you\s+plan\s+to\s+use\s+chatgpt|what\s+do\s+you\s+(?:mainly\s+)?want\s+to\s+use\s+chatgpt\s+for|we[’']ll\s+use\s+this\s+information/i;
+        const onboardingOptionPattern = /school\s+work\s+personal\s+tasks\s+fun\s+and\s+entertainment|personal\s+tasks|fun\s+and\s+entertainment|personal\s+use|work\s+or\s+business|education/i;
+        const onboardingChinesePattern = /是什么促使你使用\s*ChatGPT|你(?:主要)?想用\s*ChatGPT\s*做什么|你打算如何使用\s*ChatGPT|使用\s*ChatGPT\s*的(?:主要)?目的|我们会利用这些信息|我们将使用这些信息|学校\s+工作\s+个人任务\s+乐趣和娱乐|个人任务\s+乐趣和娱乐/i;
+        const isOnboarding = onboardingTitlePattern.test(pageText)
+          || onboardingOptionPattern.test(pageText)
+          || onboardingChinesePattern.test(pageText);
         const isHome = /where\s+should\s+we\s+begin/i.test(pageText)
           || Boolean(document.querySelector('textarea, [contenteditable="true"]'));
 
@@ -7414,16 +7802,25 @@ async function handleChatGptOnboardingOnTab(tabId) {
         };
 
         if (isOnboarding) {
-          const skip = candidates.find((el) => /^(skip|跳过)$/i.test(actionText(el)));
+          const skip = candidates.find((el) => /^(skip|跳过)$/i.test(actionText(el)) && isEnabled(el));
           if (skip) {
             click(skip);
             return { state: 'onboarding', action: 'skip', buttonText: actionText(skip), url: location.href };
           }
 
-          const option = candidates.find((el) => /personal\s+tasks|fun\s+and\s+entertainment|work|other|school|个人|工作|其他|学校|乐趣|娱乐/i.test(actionText(el)));
+          const readyNext = candidates.find((el) => /^(next|continue|下一步|继续)$/i.test(actionText(el)) && isEnabled(el));
+          if (readyNext) {
+            click(readyNext);
+            return { state: 'onboarding', action: 'next', buttonText: actionText(readyNext), url: location.href };
+          }
+
+          const option = candidates.find((el) => /personal\s+tasks|fun\s+and\s+entertainment|personal\s+use|work|business|education|other|school|个人|工作|业务|教育|其他|学校|乐趣|娱乐/i.test(actionText(el)) && isEnabled(el));
           if (option) {
             click(option);
-            const next = candidates.find((el) => /^(next|continue|下一步|继续)$/i.test(actionText(el)));
+            const refreshedCandidates = Array.from(document.querySelectorAll(
+              'button, [role="button"], a, [role="link"], input[type="button"], input[type="submit"]'
+            )).filter(isVisible);
+            const next = refreshedCandidates.find((el) => /^(next|continue|下一步|继续)$/i.test(actionText(el)) && isEnabled(el));
             if (next) click(next);
             return { state: 'onboarding', action: next ? 'select_and_next' : 'select', buttonText: actionText(option), url: location.href };
           }
@@ -7480,10 +7877,15 @@ async function waitForStep5ChatGptPostSubmit(timeoutMs = 45000) {
           await addLog('步骤 5：已自动点击 ChatGPT 入门页 Skip。', 'ok');
         } else if (onboardingState.action === 'select_and_next') {
           await addLog('步骤 5：已自动选择 ChatGPT 入门页选项并点击 Next。', 'ok');
+        } else if (onboardingState.action === 'next') {
+          await addLog('步骤 5：已自动点击 ChatGPT 入门页 Next。', 'ok');
         } else if (onboardingState.action === 'select') {
-          await addLog('步骤 5：已自动选择 ChatGPT 入门页选项。', 'ok');
+          await addLog('步骤 5：已自动选择 ChatGPT 入门页选项，继续等待 Next/主页就绪...', 'info');
+        } else {
+          await addLog('步骤 5：已识别 ChatGPT 入门页，正在等待可点击选项或下一步按钮...', 'info');
         }
-        return { success: true, chatGptOnboarding: true, onboardingAction: onboardingState.action };
+        await sleepWithStop(900);
+        continue;
       }
 
       if (onboardingState?.state === 'home') {
@@ -7518,18 +7920,24 @@ async function executeStep5(state) {
       payload: { firstName, lastName, year, month, day },
     });
   } catch (err) {
-    if (!isRetryableContentScriptTransportError(err)) {
+    const errorMessage = getErrorMessage(err);
+    const retryableTransport = isRetryableContentScriptTransportError(err);
+    const shouldCheckChatGptPostSubmit = retryableTransport || isStep5PostSubmitIndeterminateError(err);
+
+    if (shouldCheckChatGptPostSubmit) {
+      await addLog(`步骤 5：资料提交后正在复核 ChatGPT 页面状态：${errorMessage}`, 'warn');
+      const postSubmit = await waitForStep5ChatGptPostSubmit(retryableTransport ? 45000 : 12000);
+      if (postSubmit?.success) {
+        await completeStepFromBackground(5, postSubmit);
+        return;
+      }
+    }
+
+    if (!retryableTransport) {
       throw err;
     }
 
-    await addLog(`步骤 5：资料提交后认证页正在跳转，后台继续确认结果：${getErrorMessage(err)}`, 'warn');
-    const postSubmit = await waitForStep5ChatGptPostSubmit(45000);
-    if (postSubmit?.success) {
-      await completeStepFromBackground(5, postSubmit);
-      return;
-    }
-
-    throw new Error(`步骤 5：资料提交后未能确认 ChatGPT 入门页或主页。原始原因：${getErrorMessage(err)}`);
+    throw new Error(`步骤 5：资料提交后未能确认 ChatGPT 入门页或主页。原始原因：${errorMessage}`);
   }
 }
 
@@ -7676,6 +8084,19 @@ async function executeStep6(state) {
 // Step 7: Poll login verification mail and submit the login code
 // ============================================================
 
+function getStep7VerificationOptions(state, mail, stepStartedAt) {
+  const loginCodeFilterAfter = state.loginVerificationRequestedAt
+    ? Math.max(0, Number(state.loginVerificationRequestedAt) - 120000)
+    : Math.max(0, stepStartedAt - 120000);
+
+  return {
+    filterAfterTimestamp: mail.provider === HOTMAIL_PROVIDER ? undefined : loginCodeFilterAfter,
+    requestFreshCodeFirst: true,
+    resendIntervalMs: mail.provider === HOTMAIL_PROVIDER ? 0 : LOGIN_VERIFICATION_EARLY_RESEND_INTERVAL_MS,
+    maxRounds: mail.provider === HOTMAIL_PROVIDER ? undefined : 2,
+  };
+}
+
 async function runStep7Attempt(state) {
   const mail = getMailConfig(state);
   if (mail.error) throw new Error(mail.error);
@@ -7725,11 +8146,7 @@ async function runStep7Attempt(state) {
     }
   }
 
-  await resolveVerificationStep(7, state, mail, {
-    filterAfterTimestamp: mail.provider === HOTMAIL_PROVIDER ? undefined : Math.max(0, stepStartedAt - 60000),
-    requestFreshCodeFirst: false,
-    resendIntervalMs: mail.provider === HOTMAIL_PROVIDER ? 0 : STANDARD_MAIL_VERIFICATION_RESEND_INTERVAL_MS,
-  });
+  await resolveVerificationStep(7, state, mail, getStep7VerificationOptions(state, mail, stepStartedAt));
 }
 
 async function rerunStep6ForStep7Recovery() {
