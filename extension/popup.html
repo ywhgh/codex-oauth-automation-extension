@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>OAuth Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <h1>OAuth Bridge</h1>
+  <p id="console-status" class="muted">正在检查本地控制台…</p>
+  <div class="panel">
+    <div class="label">当前页面</div>
+    <div id="page-summary" class="summary">暂无脱敏状态</div>
+  </div>
+  <div id="flags" class="flags"></div>
+  <div class="actions">
+    <button id="refresh">刷新</button>
+    <button id="open-console" class="primary">打开控制台</button>
+  </div>
+  <p class="note">扩展只发送 host/path 和页面结构布尔值，不读取密码、验证码、Cookie 或 token。</p>
+  <script src="popup.js"></script>
+</body>
+</html>

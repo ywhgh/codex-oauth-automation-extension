@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oauth-console"
+version = "0.1.0"
+description = "Secret-safe AdsPower CDP OpenAI/Codex OAuth console"
+requires-python = ">=3.10"
+dependencies = [
+  "websocket-client>=1.7",
+  "psutil>=5.9"
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+oauth-console = "oauth_console.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["oauth_console*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

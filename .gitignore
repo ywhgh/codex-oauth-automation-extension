@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Local runtime output
+*.log
+*.out.log
+*.err.log
+.env
+.env.*
+
+# Local planning / operator notes
+.task-attestation
+.task_plan.md
+task_plan.md
+progress.md
+findings.md
+
+# Local account/config files
+accounts.md
+accounts.txt
+codex_*.md
+*.local.*
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

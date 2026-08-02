@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "OAuth Console Bridge",
+  "version": "0.1.0",
+  "description": "将 AdsPower 中 OpenAI/CPA 页面状态以脱敏元数据桥接到本机 OAuth 控制台。",
+  "permissions": ["tabs", "storage"],
+  "host_permissions": [
+    "https://auth.openai.com/*",
+    "http://localhost:8317/*",
+    "http://localhost:1455/*",
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*"
+  ],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "OAuth Console Bridge",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://auth.openai.com/*",
+        "http://localhost:8317/*",
+        "http://localhost:1455/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
